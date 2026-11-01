@@ -22,6 +22,16 @@ A production-inspired monitoring system that tracks and analyzes backend API usa
 - **CloudWatch**: Sequence-token handling for `put_log_events` when using existing log streams.
 - **Dependencies**: Pinned with minimum versions (e.g. `Flask>=3.0.0,<4`) for security updates.
 
+## Logging design
+
+Request logging is **asynchronous**. `after_request` builds a record (endpoint, method, status, latency, timestamp, IP, user-agent) and `put_nowait`s it on an in-memory `queue.Queue` (max size `LOG_QUEUE_MAX`, default 10000). If the queue is full, the record is **dropped** and a counter is incremented — the HTTP response is never delayed or failed by logging.
+
+A **daemon worker thread** (started lazily on the first logged request, one per Gunicorn process) batch-inserts into PostgreSQL when it has `LOG_BATCH_SIZE` records (default 100) **or** `LOG_FLUSH_SECONDS` (default 2) have passed. CloudWatch, if configured, is written from this worker, not from the request. `flush_logs()` drains the queue immediately (used in tests and on shutdown). `atexit` and `SIGTERM` also flush so Kubernetes restarts lose fewer records.
+
+**Trade-off:** if the process crashes hard (OOM, `kill -9`), up to a few seconds of logs still in the queue can be lost. That is accepted for now in exchange for not blocking every request on a database write.
+
+`GET /api/analytics/logger-status` reports `queue_size`, `dropped_count`, and `total_written_count`.
+
 ## Architecture
 
 ```

@@ -17,7 +17,7 @@ else:
     os.environ['DATABASE_URL'] = 'sqlite:///' + os.path.abspath(_tmp.name).replace('\\', '/')
 
 from flask import jsonify  # noqa: E402
-from app import app, db, APIRequest  # noqa: E402
+from app import app, db, APIRequest, flush_logs, reset_logging_state  # noqa: E402
 
 # Extra route used only in tests to check endpoint normalization
 if '/users/<id>' not in {rule.rule for rule in app.url_map.iter_rules()}:
@@ -30,11 +30,13 @@ if '/users/<id>' not in {rule.rule for rule in app.url_map.iter_rules()}:
 def client():
     """Flask test client + empty api_requests table for every test."""
     app.config['TESTING'] = True
+    reset_logging_state()
     with app.app_context():
         db.create_all()
         APIRequest.query.delete()
         db.session.commit()
     with app.test_client() as test_client:
         yield test_client
+    reset_logging_state()
     with app.app_context():
         db.session.remove()

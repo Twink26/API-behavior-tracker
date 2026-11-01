@@ -7,6 +7,10 @@ and provides analytics endpoints.
 import os
 import time
 import logging
+import atexit
+import queue
+import signal
+import threading
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS
@@ -26,6 +30,11 @@ SKIP_LOG_PATHS = [
     '/dashboard',
     '/api/analytics',
 ]
+
+# Async log queue (request never waits on the DB)
+LOG_QUEUE_MAX = int(os.getenv('LOG_QUEUE_MAX', '10000'))
+LOG_BATCH_SIZE = int(os.getenv('LOG_BATCH_SIZE', '100'))
+LOG_FLUSH_SECONDS = float(os.getenv('LOG_FLUSH_SECONDS', '2'))
 
 # Database configuration
 app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
@@ -127,6 +136,18 @@ class APIRequest(db.Model):
 # Lazy DB init flag (avoids startup failure when DB not ready in K8s)
 _db_initialized = False
 
+# One queue + worker per process (Gunicorn workers each have their own)
+_log_queue = queue.Queue(maxsize=LOG_QUEUE_MAX)
+_pending = []
+_pending_lock = threading.Lock()
+_counts_lock = threading.Lock()
+_worker_lock = threading.Lock()
+_write_lock = threading.Lock()
+_stop_event = threading.Event()
+_worker_started = False
+_dropped_count = 0
+_total_written_count = 0
+
 
 def _should_skip_logging(path):
     """True if this path is in SKIP_LOG_PATHS (exact or prefix)."""
@@ -134,6 +155,118 @@ def _should_skip_logging(path):
         if path == skipped or path.startswith(skipped + '/'):
             return True
     return False
+
+
+def _drain_queue():
+    """Take all currently queued records (non-blocking)."""
+    items = []
+    while True:
+        try:
+            items.append(_log_queue.get_nowait())
+        except queue.Empty:
+            break
+    return items
+
+
+def _write_batch(records):
+    """Insert a batch into Postgres and optionally send CloudWatch events."""
+    global _total_written_count
+    if not records:
+        return
+    with app.app_context():
+        db.session.bulk_insert_mappings(APIRequest, records)
+        db.session.commit()
+    with _counts_lock:
+        _total_written_count += len(records)
+    if cloudwatch_logs:
+        for rec in records:
+            try:
+                _put_cloudwatch_log(
+                    rec['method'], rec['endpoint'],
+                    rec['status_code'], rec['latency_ms']
+                )
+            except Exception as e:
+                logger.warning("Failed to log to CloudWatch: %s", e)
+
+
+def flush_logs():
+    """Write everything currently queued/pending immediately (tests + shutdown)."""
+    with _pending_lock:
+        records = list(_pending)
+        _pending.clear()
+    records.extend(_drain_queue())
+    if not records:
+        return
+    with _write_lock:
+        try:
+            _write_batch(records)
+        except Exception:
+            logger.exception("Log flush/insert failed")
+            try:
+                db.session.rollback()
+            except Exception:
+                pass
+
+
+def _log_worker():
+    """Batch-write queued records every LOG_BATCH_SIZE or LOG_FLUSH_SECONDS."""
+    last_flush = time.time()
+    while not _stop_event.is_set():
+        try:
+            item = _log_queue.get(timeout=0.2)
+            with _pending_lock:
+                _pending.append(item)
+        except queue.Empty:
+            pass
+        due = (time.time() - last_flush) >= LOG_FLUSH_SECONDS
+        with _pending_lock:
+            ready = _pending and (len(_pending) >= LOG_BATCH_SIZE or due)
+            to_write = list(_pending) if ready else []
+            if ready:
+                _pending.clear()
+        if to_write:
+            with _write_lock:
+                try:
+                    _write_batch(to_write)
+                except Exception:
+                    logger.exception("Log batch insert failed")
+                    time.sleep(0.5)
+            last_flush = time.time()
+    flush_logs()
+
+
+def _ensure_log_worker():
+    """Start the daemon worker once per process (lazy, Gunicorn-safe)."""
+    global _worker_started
+    with _worker_lock:
+        if _worker_started:
+            return
+        threading.Thread(target=_log_worker, name='log-worker', daemon=True).start()
+        _worker_started = True
+
+
+def _shutdown_logging(*_args):
+    """Flush leftover records on process exit (atexit / SIGTERM)."""
+    _stop_event.set()
+    flush_logs()
+
+
+atexit.register(_shutdown_logging)
+try:
+    signal.signal(signal.SIGTERM, _shutdown_logging)
+except (ValueError, OSError):
+    pass
+
+
+def reset_logging_state():
+    """Drop queued records and reset counters (tests only)."""
+    global _dropped_count, _total_written_count
+    with _pending_lock:
+        _pending.clear()
+    _drain_queue()
+    with _counts_lock:
+        _dropped_count = 0
+        _total_written_count = 0
 
 
 # Middleware to log all requests
@@ -154,45 +287,32 @@ def log_request():
 
 @app.after_request
 def log_response(response):
-    """Log response and store in database"""
+    """Enqueue a log record; never wait on the database."""
     if _should_skip_logging(request.path):
         return response
 
-    # Calculate latency
-    start = getattr(request, 'start_time', time.time())
-    latency_ms = (time.time() - start) * 1000
-    
-    # Extract request details
-    # Save the route template (/users/<id>), not /users/1; unknown routes → "unmatched"
-    endpoint = request.url_rule.rule if request.url_rule else 'unmatched'
-    method = request.method
-    status_code = response.status_code
-    ip_address = request.remote_addr
-    user_agent = request.headers.get('User-Agent', '')
-    
-    # Log to CloudWatch if available
-    if cloudwatch_logs:
-        try:
-            _put_cloudwatch_log(method, endpoint, status_code, latency_ms)
-        except Exception as e:
-            logger.warning("Failed to log to CloudWatch: %s", e)
-    
-    # Store in database (async in production, sync for simplicity)
+    global _dropped_count
     try:
-        api_request = APIRequest(
-            endpoint=endpoint,
-            method=method,
-            status_code=status_code,
-            latency_ms=latency_ms,
-            ip_address=ip_address,
-            user_agent=user_agent
-        )
-        db.session.add(api_request)
-        db.session.commit()
-    except Exception as e:
-        logger.error("Failed to log request to database: %s", e)
-        db.session.rollback()
-    
+        start = getattr(request, 'start_time', time.time())
+        latency_ms = (time.time() - start) * 1000
+        record = {
+            'endpoint': request.url_rule.rule if request.url_rule else 'unmatched',
+            'method': request.method,
+            'status_code': response.status_code,
+            'latency_ms': latency_ms,
+            'timestamp': datetime.now(timezone.utc),
+            'ip_address': request.remote_addr,
+            'user_agent': request.headers.get('User-Agent', ''),
+        }
+        _ensure_log_worker()
+        _log_queue.put_nowait(record)
+    except queue.Full:
+        with _counts_lock:
+            _dropped_count += 1
+        logger.warning("Log queue full; dropping record")
+    except Exception:
+        logger.exception("Failed to enqueue request log")
+
     return response
 
 
@@ -209,6 +329,21 @@ def health_check():
     return jsonify({
         'status': 'healthy',
         'timestamp': datetime.now(timezone.utc).isoformat()
+    }), 200
+
+
+@app.route('/api/analytics/logger-status', methods=['GET'])
+def logger_status():
+    """Queue depth and drop/write counters (not itself logged)."""
+    with _pending_lock:
+        pending = len(_pending)
+    with _counts_lock:
+        dropped = _dropped_count
+        written = _total_written_count
+    return jsonify({
+        'queue_size': _log_queue.qsize() + pending,
+        'dropped_count': dropped,
+        'total_written_count': written,
     }), 200
 
 
