@@ -117,3 +117,12 @@ def test_sigterm_exits_when_no_previous_handler(client):
     with patch('app._previous_sigterm', signal.SIG_DFL):
         with pytest.raises(SystemExit):
             _handle_sigterm(signal.SIGTERM, None)
+
+
+def test_landing_page_is_served_and_not_logged(client):
+    """GET / returns the landing page and does not create a log row."""
+    resp = client.get('/')
+    assert resp.status_code == 200
+    assert b'API Behavior Tracker' in resp.data
+    flush_logs()
+    assert _rows() == []

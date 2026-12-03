@@ -17,7 +17,7 @@ import signal
 import threading
 from datetime import datetime, timezone, timedelta
 from functools import wraps
-from flask import Flask, request, jsonify, render_template
+from flask import Flask, request, jsonify, render_template, send_from_directory
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import func, desc, case, text
@@ -31,6 +31,7 @@ CORS(app)
 # Do not write these to the request log (edit this list as needed).
 # '/api/analytics' also skips everything under /api/analytics/.
 SKIP_LOG_PATHS = [
+    '/',
     '/health',
     '/dashboard',
     '/api/analytics',
@@ -386,6 +387,15 @@ def log_response(response):
         logger.exception("Failed to enqueue request log")
 
     return response
+
+
+LANDING_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'landing')
+
+
+@app.route('/', methods=['GET'])
+def landing_page():
+    """Serve the public marketing landing page."""
+    return send_from_directory(LANDING_DIR, 'index.html')
 
 
 @app.route('/dashboard', methods=['GET'])
