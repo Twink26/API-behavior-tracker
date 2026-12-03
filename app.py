@@ -8,7 +8,10 @@ import os
 import time
 import logging
 import atexit
+import hashlib
+import math
 import queue
+import secrets
 import signal
 import threading
 from datetime import datetime, timezone, timedelta
@@ -29,7 +32,14 @@ SKIP_LOG_PATHS = [
     '/health',
     '/dashboard',
     '/api/analytics',
+    '/api/ingest',
+    '/api/projects',
 ]
+
+# Ingestion limits / admin auth
+INGEST_MAX_EVENTS = int(os.getenv('INGEST_MAX_EVENTS', '500'))
+INGEST_MAX_FUTURE_SECONDS = 300
+ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
 
 # Async log queue (request never waits on the DB)
 LOG_QUEUE_MAX = int(os.getenv('LOG_QUEUE_MAX', '10000'))
@@ -42,6 +52,7 @@ app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
     'postgresql+psycopg2://api_tracker:password@localhost:5432/api_tracker'
 )
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_CONTENT_LENGTH', str(1024 * 1024)))
 
 # Initialize database
 db = SQLAlchemy(app)
@@ -107,11 +118,26 @@ logger = logging.getLogger(__name__)
 
 
 # Database Models
+class Project(db.Model):
+    """A customer app that reports its API traffic. The API key is stored hashed."""
+    __tablename__ = 'projects'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False)
+    key_prefix = db.Column(db.String(12), nullable=False)
+    key_hash = db.Column(db.String(64), nullable=False, unique=True, index=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False,
+                           default=lambda: datetime.now(timezone.utc))
+    is_active = db.Column(db.Boolean, nullable=False, default=True)
+
+
 class APIRequest(db.Model):
     """Model to store API request logs"""
     __tablename__ = 'api_requests'
     
     id = db.Column(db.Integer, primary_key=True)
+    # NULL = the tracker's own traffic; otherwise the project that reported it
+    project_id = db.Column(db.Integer, db.ForeignKey('projects.id'), nullable=True, index=True)
     endpoint = db.Column(db.String(500), nullable=False, index=True)
     method = db.Column(db.String(10), nullable=False, index=True)
     status_code = db.Column(db.Integer, nullable=False, index=True)
@@ -123,6 +149,7 @@ class APIRequest(db.Model):
     def to_dict(self):
         return {
             'id': self.id,
+            'project_id': self.project_id,
             'endpoint': self.endpoint,
             'method': self.method,
             'status_code': self.status_code,
@@ -345,6 +372,135 @@ def logger_status():
         'dropped_count': dropped,
         'total_written_count': written,
     }), 200
+
+
+# ---------------------------------------------------------------------------
+# Projects + ingestion (lets other apps report their API traffic)
+# ---------------------------------------------------------------------------
+def _hash_key(key):
+    return hashlib.sha256(key.encode('utf-8')).hexdigest()
+
+
+def _admin_ok():
+    """Constant-time check of the Bearer token against ADMIN_TOKEN (disabled if unset)."""
+    if not ADMIN_TOKEN:
+        return False
+    auth = request.headers.get('Authorization', '')
+    token = auth[7:] if auth.startswith('Bearer ') else ''
+    return secrets.compare_digest(token, ADMIN_TOKEN)
+
+
+@app.route('/api/projects', methods=['POST'])
+def create_project():
+    """Create a project and return its API key (shown once; only a hash is stored)."""
+    if not _admin_ok():
+        return jsonify({'error': 'admin authorization required'}), 401
+    data = request.get_json(silent=True) or {}
+    name = data.get('name')
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+        return jsonify({'error': "'name' must be a non-empty string up to 100 chars"}), 400
+    key = 'apt_' + secrets.token_urlsafe(32)
+    project = Project(name=name.strip(), key_prefix=key[:8], key_hash=_hash_key(key))
+    db.session.add(project)
+    db.session.commit()
+    return jsonify({
+        'id': project.id,
+        'name': project.name,
+        'api_key': key,
+        'note': 'Store this key now; it cannot be shown again.',
+    }), 201
+
+
+def _project_from_key():
+    """Look up the active project for the X-API-Key header, or None."""
+    key = request.headers.get('X-API-Key', '')
+    if not key:
+        return None
+    return Project.query.filter_by(key_hash=_hash_key(key), is_active=True).first()
+
+
+def _validate_event(ev, project_id, now):
+    """Return (record, None) or (None, error message) for one ingest event."""
+    if not isinstance(ev, dict):
+        return None, 'event must be an object'
+    endpoint = ev.get('endpoint')
+    if not isinstance(endpoint, str) or not endpoint or len(endpoint) > 500:
+        return None, "'endpoint' must be a string of 1-500 chars"
+    method = ev.get('method')
+    if not isinstance(method, str) or method.upper() not in (
+            'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'):
+        return None, "'method' must be a valid HTTP method"
+    status = ev.get('status_code')
+    if isinstance(status, bool) or not isinstance(status, int) or not 100 <= status <= 599:
+        return None, "'status_code' must be an integer 100-599"
+    latency = ev.get('latency_ms')
+    if (isinstance(latency, bool) or not isinstance(latency, (int, float))
+            or not math.isfinite(latency) or latency < 0):
+        return None, "'latency_ms' must be a non-negative number"
+    ts = now
+    if ev.get('timestamp') is not None:
+        try:
+            ts = _aware_utc(datetime.fromisoformat(str(ev['timestamp']).replace('Z', '+00:00')))
+        except ValueError:
+            return None, "'timestamp' must be ISO 8601"
+        if ts > now + timedelta(seconds=INGEST_MAX_FUTURE_SECONDS):
+            return None, "'timestamp' is in the future"
+    ip = ev.get('ip_address')
+    ua = ev.get('user_agent')
+    return {
+        'project_id': project_id,
+        'endpoint': endpoint,
+        'method': method.upper(),
+        'status_code': status,
+        'latency_ms': float(latency),
+        'timestamp': ts,
+        'ip_address': str(ip)[:45] if ip else None,
+        'user_agent': str(ua)[:500] if ua else None,
+    }, None
+
+
+@app.route('/api/ingest', methods=['POST'])
+def ingest():
+    """Accept a batch of request events from a project's API (X-API-Key auth).
+
+    Body: {"events": [{"endpoint","method","status_code","latency_ms",
+                       "timestamp"?, "ip_address"?, "user_agent"?}, ...]}
+    Valid events are queued for the same batch writer as the tracker's own logs.
+    """
+    global _dropped_count
+    project = _project_from_key()
+    if project is None:
+        return jsonify({'error': 'invalid or missing X-API-Key'}), 401
+    data = request.get_json(silent=True)
+    events = data.get('events') if isinstance(data, dict) else None
+    if not isinstance(events, list) or not events:
+        return jsonify({'error': "body must be {'events': [ ... ]} with at least one event"}), 400
+    if len(events) > INGEST_MAX_EVENTS:
+        return jsonify({'error': f'at most {INGEST_MAX_EVENTS} events per request'}), 413
+
+    now = datetime.now(timezone.utc)
+    accepted, dropped, errors = 0, 0, []
+    _ensure_log_worker()
+    for i, ev in enumerate(events):
+        record, err = _validate_event(ev, project.id, now)
+        if err:
+            errors.append({'index': i, 'error': err})
+            continue
+        try:
+            _log_queue.put_nowait(record)
+            accepted += 1
+        except queue.Full:
+            dropped += 1
+    if dropped:
+        with _counts_lock:
+            _dropped_count += dropped
+    if accepted == 0 and dropped:
+        resp = jsonify({'accepted': 0, 'dropped': dropped, 'rejected': len(errors),
+                        'errors': errors[:20], 'error': 'server busy, retry later'})
+        resp.headers['Retry-After'] = '5'
+        return resp, 503
+    return jsonify({'accepted': accepted, 'dropped': dropped,
+                    'rejected': len(errors), 'errors': errors[:20]}), 202
 
 
 # Analytics Endpoints
