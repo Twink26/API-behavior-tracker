@@ -32,6 +32,31 @@ A **daemon worker thread** (started lazily on the first logged request, one per 
 
 `GET /api/analytics/logger-status` reports `queue_size`, `dropped_count`, and `total_written_count`.
 
+## Tracking other apps (ingestion)
+
+The tracker can record traffic from *other* APIs. Each app is a **project** with its own API key.
+
+1. Set `ADMIN_TOKEN` on the tracker (the project endpoint is disabled while it is empty).
+2. Create a project (the key is shown once; only its SHA-256 hash is stored):
+```bash
+curl -X POST http://localhost:5000/api/projects \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "my-shop-api"}'
+```
+3. Send events with `X-API-Key` (max `INGEST_MAX_EVENTS`=500 per call; `202` = accepted, `503` + `Retry-After` = busy):
+```bash
+curl -X POST http://localhost:5000/api/ingest \
+  -H "X-API-Key: apt_..." -H "Content-Type: application/json" \
+  -d '{"events": [{"endpoint": "/orders/<id>", "method": "GET", "status_code": 200, "latency_ms": 12.5}]}'
+```
+Optional per event: `timestamp` (ISO 8601, not >5 min in the future), `ip_address`, `user_agent`. Invalid events are rejected individually and listed in the response; valid ones in the same batch are still stored.
+
+For Flask apps, `clients/flask_middleware.py` does this automatically (`track_api(app, url, key)`).
+
+**Existing database?** Run `migrations/001_projects_and_ingest.sql` once (adds `projects` and `api_requests.project_id`).
+
+**Not done yet:** analytics endpoints and the dashboard still aggregate *all* rows; per-project filtering and dashboard login come next.
+
 ## Architecture
 
 ```
