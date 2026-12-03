@@ -22,11 +22,21 @@ A production-inspired monitoring system that tracks and analyzes backend API usa
 - **CloudWatch**: Sequence-token handling for `put_log_events` when using existing log streams.
 - **Dependencies**: Pinned with minimum versions (e.g. `Flask>=3.0.0,<4`) for security updates.
 
+## Authentication
+
+Protected routes (`/api/analytics/*` and `/api/requests`) require the header `X-API-Key`. Set `ANALYTICS_API_KEY` in your environment (or copy `env.example` to `.env` for Docker Compose). If it is unset, those endpoints return **503**. This is a **single shared key** for now.
+
+```bash
+curl -H "X-API-Key: your-secret-key" http://localhost:5000/api/analytics/summary
+```
+
+`/health` and `/dashboard` do not require a key. The dashboard stores the key in `sessionStorage` and sends it on each fetch.
+
 ## Logging design
 
 Request logging is **asynchronous**. `after_request` builds a record (endpoint, method, status, latency, timestamp, IP, user-agent) and `put_nowait`s it on an in-memory `queue.Queue` (max size `LOG_QUEUE_MAX`, default 10000). If the queue is full, the record is **dropped** and a counter is incremented — the HTTP response is never delayed or failed by logging.
 
-A **daemon worker thread** (started lazily on the first logged request, one per Gunicorn process) batch-inserts into PostgreSQL when it has `LOG_BATCH_SIZE` records (default 100) **or** `LOG_FLUSH_SECONDS` (default 2) have passed. CloudWatch, if configured, is written from this worker, not from the request. `flush_logs()` drains the queue immediately (used in tests and on shutdown). `atexit` and `SIGTERM` also flush so Kubernetes restarts lose fewer records.
+A **daemon worker thread** (started lazily on the first logged request, one per Gunicorn process) batch-inserts into PostgreSQL when it has `LOG_BATCH_SIZE` records (default 100) **or** `LOG_FLUSH_SECONDS` (default 2) have passed. CloudWatch, if configured, is written from this worker, not from the request. `flush_logs()` drains the queue immediately (used in tests and on shutdown). Queued records are also flushed at process exit; `SIGTERM` is passed on to the server's own handler so shutdown proceeds normally.
 
 **Trade-off:** if the process crashes hard (OOM, `kill -9`), up to a few seconds of logs still in the queue can be lost. That is accepted for now in exchange for not blocking every request on a database write.
 
@@ -95,8 +105,9 @@ For Flask apps, `clients/flask_middleware.py` does this automatically (`track_ap
 cd "API behaviour tracker"
 ```
 
-2. **Set up environment variables** (optional, for CloudWatch):
+2. **Set up environment variables** (`ANALYTICS_API_KEY` is needed for analytics; AWS values are optional, for CloudWatch):
 ```bash
+export ANALYTICS_API_KEY=your-secret-key
 export AWS_ACCESS_KEY_ID=your_access_key
 export AWS_SECRET_ACCESS_KEY=your_secret_key
 export AWS_REGION=us-east-1
@@ -114,8 +125,8 @@ curl http://localhost:5000/health
 
 5. **Make some test requests**:
 ```bash
-curl http://localhost:5000/api/analytics/summary
-curl http://localhost:5000/api/analytics/most-used
+curl -H "X-API-Key: your-secret-key" http://localhost:5000/api/analytics/summary
+curl -H "X-API-Key: your-secret-key" http://localhost:5000/api/analytics/most-used
 ```
 
 ### Kubernetes Deployment

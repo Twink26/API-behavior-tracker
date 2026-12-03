@@ -9,12 +9,14 @@ import time
 import logging
 import atexit
 import hashlib
+import hmac
 import math
 import queue
 import secrets
 import signal
 import threading
 from datetime import datetime, timezone, timedelta
+from functools import wraps
 from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
@@ -172,8 +174,27 @@ _worker_lock = threading.Lock()
 _write_lock = threading.Lock()
 _stop_event = threading.Event()
 _worker_started = False
+_worker_thread = None
 _dropped_count = 0
 _total_written_count = 0
+
+
+def require_api_key(view):
+    """Require X-API-Key; 503 if unset, 401 if missing/wrong (same message)."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        configured = os.getenv('ANALYTICS_API_KEY') or ''
+        if not configured:
+            return jsonify({'error': 'ANALYTICS_API_KEY is not configured'}), 503
+        provided = request.headers.get('X-API-Key') or ''
+        try:
+            ok = hmac.compare_digest(provided, configured)
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            return jsonify({'error': 'unauthorized'}), 401
+        return view(*args, **kwargs)
+    return wrapped
 
 
 def _should_skip_logging(path):
@@ -264,23 +285,39 @@ def _log_worker():
 
 def _ensure_log_worker():
     """Start the daemon worker once per process (lazy, Gunicorn-safe)."""
-    global _worker_started
+    global _worker_started, _worker_thread
     with _worker_lock:
         if _worker_started:
             return
-        threading.Thread(target=_log_worker, name='log-worker', daemon=True).start()
+        _worker_thread = threading.Thread(target=_log_worker, name='log-worker', daemon=True)
+        _worker_thread.start()
         _worker_started = True
 
 
-def _shutdown_logging(*_args):
-    """Flush leftover records on process exit (atexit / SIGTERM)."""
+def _shutdown_logging():
+    """Stop the worker and flush leftover records on process exit (atexit)."""
     _stop_event.set()
+    if _worker_thread is not None:
+        # Let the worker finish the batch it is holding before the final flush
+        _worker_thread.join(timeout=5)
     flush_logs()
 
 
 atexit.register(_shutdown_logging)
+
+_previous_sigterm = None
+
+
+def _handle_sigterm(signum, frame):
+    """Pass SIGTERM on so the process still exits; atexit then flushes the logs."""
+    if callable(_previous_sigterm):
+        _previous_sigterm(signum, frame)  # e.g. Gunicorn's graceful worker stop
+    elif _previous_sigterm != signal.SIG_IGN:
+        raise SystemExit(0)
+
+
 try:
-    signal.signal(signal.SIGTERM, _shutdown_logging)
+    _previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
 except (ValueError, OSError):
     pass
 
@@ -296,12 +333,19 @@ def reset_logging_state():
         _total_written_count = 0
 
 
+def _fit(column, value):
+    """Cut a string to its column length so one long value can't fail a whole batch."""
+    if value is None:
+        return None
+    return value[:APIRequest.__table__.columns[column].type.length]
+
+
 # Middleware to log all requests
 @app.before_request
 def log_request():
     """Log every incoming request"""
     global _db_initialized
-    request.start_time = time.time()
+    request.start_time = time.perf_counter()
     # Lazy DB init on first request (K8s-friendly: app can start before Postgres is ready)
     if not _db_initialized:
         try:
@@ -320,16 +364,17 @@ def log_response(response):
 
     global _dropped_count
     try:
-        start = getattr(request, 'start_time', time.time())
-        latency_ms = (time.time() - start) * 1000
+        start = getattr(request, 'start_time', time.perf_counter())
+        latency_ms = (time.perf_counter() - start) * 1000
+        endpoint = request.url_rule.rule if request.url_rule else 'unmatched'
         record = {
-            'endpoint': request.url_rule.rule if request.url_rule else 'unmatched',
-            'method': request.method,
+            'endpoint': _fit('endpoint', endpoint),
+            'method': _fit('method', request.method),
             'status_code': response.status_code,
             'latency_ms': latency_ms,
             'timestamp': datetime.now(timezone.utc),
-            'ip_address': request.remote_addr,
-            'user_agent': request.headers.get('User-Agent', ''),
+            'ip_address': _fit('ip_address', request.remote_addr),
+            'user_agent': _fit('user_agent', request.headers.get('User-Agent', '')),
         }
         _ensure_log_worker()
         _log_queue.put_nowait(record)
@@ -360,6 +405,7 @@ def health_check():
 
 
 @app.route('/api/analytics/logger-status', methods=['GET'])
+@require_api_key
 def logger_status():
     """Queue depth and drop/write counters (not itself logged)."""
     with _pending_lock:
@@ -511,6 +557,7 @@ def _parse_hours(default=24, max_hours=720):
 
 
 @app.route('/api/analytics/most-used', methods=['GET'])
+@require_api_key
 def get_most_used_endpoints():
     """Get most frequently used endpoints"""
     limit = min(request.args.get('limit', 10, type=int), 1000)
@@ -547,6 +594,7 @@ def get_most_used_endpoints():
 
 
 @app.route('/api/analytics/error-rates', methods=['GET'])
+@require_api_key
 def get_error_rates():
     """Get error rates by endpoint"""
     hours = _parse_hours()
@@ -640,6 +688,7 @@ def _is_postgres():
 
 
 @app.route('/api/analytics/response-times', methods=['GET'])
+@require_api_key
 def get_average_response_times():
     """Get average response times by endpoint"""
     hours = _parse_hours()
@@ -722,6 +771,7 @@ def get_average_response_times():
 
 
 @app.route('/api/analytics/summary', methods=['GET'])
+@require_api_key
 def get_summary():
     """Get overall summary statistics"""
     hours = _parse_hours()
@@ -805,6 +855,7 @@ def _pg_bucket_column(hours):
 
 
 @app.route('/api/analytics/timeseries', methods=['GET'])
+@require_api_key
 def get_timeseries():
     """Request counts per time bucket (hourly or 5-minute)."""
     hours = _parse_hours()
@@ -862,6 +913,7 @@ def get_timeseries():
 
 
 @app.route('/api/requests', methods=['GET'])
+@require_api_key
 def get_recent_requests():
     """Get recent API requests"""
     limit = min(request.args.get('limit', 100, type=int), 1000)
@@ -885,4 +937,5 @@ def get_recent_requests():
 if __name__ == '__main__':
     # Run the app
     port = int(os.getenv('PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=True)
+    debug = os.getenv('FLASK_DEBUG') == '1'
+    app.run(host='0.0.0.0', port=port, debug=debug)

@@ -51,6 +51,10 @@
     th { color: #555; font-weight: 600; }
     tr.high-error { background: #fdecea; color: #8a1c14; }
     canvas { max-height: 280px; }
+    .key-gate { max-width: 420px; margin: 40px auto; background: #fff; border: 1px solid #e5e5e5; border-radius: 8px; padding: 24px; }
+    .key-gate input { width: 100%; padding: 8px; margin: 8px 0 12px; }
+    .key-gate button { padding: 8px 16px; }
+    .logout { font-size: 0.85rem; }
   </style>
 </head>
 <body>
@@ -65,9 +69,16 @@
         <option value="168">Last 7 days</option>
       </select>
     </label>
+    <a href="#" class="logout" id="logoutLink" onclick="logout(); return false;">Log out</a>
   </header>
 
-  <main>
+  <div id="keyGate" class="key-gate" hidden>
+    <p id="keyMessage">Enter API key</p>
+    <input type="password" id="apiKeyInput" placeholder="API key" autocomplete="off">
+    <button type="button" onclick="saveApiKey()">Save</button>
+  </div>
+
+  <main id="dashboardMain">
     <div class="cards">
       <div class="card"><div class="label">Total requests</div><div class="value" id="totalRequests">—</div></div>
       <div class="card"><div class="label">Error rate</div><div class="value" id="errorRate">—</div></div>
@@ -119,14 +130,49 @@
     let mostUsedChart = null;
     let latencyChart = null;
     let timeseriesChart = null;
+    const KEY_STORE = 'analyticsApiKey';
 
     function hours() {
       return document.getElementById('hours').value;
     }
 
-    // Fetch JSON from an existing analytics endpoint
+    function getSavedKey() {
+      return sessionStorage.getItem(KEY_STORE) || '';
+    }
+
+    function showGate(message) {
+      document.getElementById('keyMessage').textContent = message;
+      document.getElementById('keyGate').hidden = false;
+      document.getElementById('dashboardMain').hidden = true;
+    }
+
+    function hideGate() {
+      document.getElementById('keyGate').hidden = true;
+      document.getElementById('dashboardMain').hidden = false;
+    }
+
+    function saveApiKey() {
+      var key = document.getElementById('apiKeyInput').value.trim();
+      if (!key) return;
+      sessionStorage.setItem(KEY_STORE, key);
+      document.getElementById('apiKeyInput').value = '';
+      hideGate();
+      loadDashboard();
+    }
+
+    function logout() {
+      sessionStorage.removeItem(KEY_STORE);
+      showGate('Enter API key');
+    }
+
+    // Fetch JSON; send X-API-Key from sessionStorage (never the query string)
     async function getJson(path) {
-      const res = await fetch(path);
+      const res = await fetch(path, { headers: { 'X-API-Key': getSavedKey() } });
+      if (res.status === 401) {
+        sessionStorage.removeItem(KEY_STORE);
+        showGate('Wrong key, try again');
+        throw new Error('unauthorized');
+      }
       if (!res.ok) throw new Error(path + ' failed (' + res.status + ')');
       return res.json();
     }
@@ -288,7 +334,12 @@
       }
     }
 
-    loadDashboard();
+    if (!getSavedKey()) {
+      showGate('Enter API key');
+    } else {
+      hideGate();
+      loadDashboard();
+    }
   </script>
 </body>
 </html>

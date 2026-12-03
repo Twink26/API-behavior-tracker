@@ -19,6 +19,9 @@ else:
 from flask import jsonify  # noqa: E402
 from app import app, db, APIRequest, flush_logs, reset_logging_state  # noqa: E402
 
+TEST_API_KEY = 'test-analytics-key'
+AUTH_HEADERS = {'X-API-Key': TEST_API_KEY}
+
 # Extra route used only in tests to check endpoint normalization
 if '/users/<id>' not in {rule.rule for rule in app.url_map.iter_rules()}:
     @app.route('/users/<id>')
@@ -30,6 +33,7 @@ if '/users/<id>' not in {rule.rule for rule in app.url_map.iter_rules()}:
 def client():
     """Flask test client + empty api_requests table for every test."""
     app.config['TESTING'] = True
+    os.environ['ANALYTICS_API_KEY'] = TEST_API_KEY
     reset_logging_state()
     with app.app_context():
         db.create_all()
