@@ -27,6 +27,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       CLOUDWATCH_LOG_GROUP: ${CLOUDWATCH_LOG_GROUP:-api-behavior-tracker}
       CLOUDWATCH_LOG_STREAM: ${CLOUDWATCH_LOG_STREAM:-api-requests}
+      ANALYTICS_API_KEY: ${ANALYTICS_API_KEY:-}
     ports:
       - "5000:5000"
     depends_on:

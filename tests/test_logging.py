@@ -1,8 +1,12 @@
 """Request-logging behaviour."""
 import queue
+import signal
 from unittest.mock import patch
 
-from app import APIRequest, app, flush_logs, _log_queue
+import pytest
+
+from app import APIRequest, app, flush_logs, _handle_sigterm, _log_queue
+from tests.conftest import AUTH_HEADERS
 
 
 def _rows():
@@ -13,7 +17,7 @@ def _rows():
 
 def test_request_is_logged(client):
     """A normal route writes one row with endpoint, method, status, and latency > 0."""
-    client.get('/api/requests')
+    client.get('/api/requests', headers=AUTH_HEADERS)
     flush_logs()
     rows = _rows()
     assert len(rows) == 1
@@ -34,7 +38,7 @@ def test_health_is_not_logged(client):
 def test_dashboard_and_analytics_not_logged(client):
     """GET /dashboard and /api/analytics/summary must not create log rows."""
     client.get('/dashboard')
-    client.get('/api/analytics/summary')
+    client.get('/api/analytics/summary', headers=AUTH_HEADERS)
     flush_logs()
     assert _rows() == []
 
@@ -87,7 +91,29 @@ def test_full_queue_drops_record(client):
     try:
         resp = client.get('/users/1')
         assert resp.status_code == 200
-        status = client.get('/api/analytics/logger-status').get_json()
+        status = client.get('/api/analytics/logger-status', headers=AUTH_HEADERS).get_json()
         assert status['dropped_count'] >= 1
     finally:
         _log_queue.put_nowait = original
+
+
+def test_long_user_agent_is_truncated(client):
+    """An oversized User-Agent is cut to the column length before insert."""
+    client.get('/users/1', headers={'User-Agent': 'a' * 2000})
+    flush_logs()
+    assert len(_rows()[0].user_agent) == 500
+
+
+def test_sigterm_calls_previous_handler(client):
+    """SIGTERM is passed on to the server's own handler (e.g. Gunicorn)."""
+    calls = []
+    with patch('app._previous_sigterm', lambda signum, frame: calls.append(signum)):
+        _handle_sigterm(signal.SIGTERM, None)
+    assert calls == [signal.SIGTERM]
+
+
+def test_sigterm_exits_when_no_previous_handler(client):
+    """With the default handler, SIGTERM still ends the process."""
+    with patch('app._previous_sigterm', signal.SIG_DFL):
+        with pytest.raises(SystemExit):
+            _handle_sigterm(signal.SIGTERM, None)

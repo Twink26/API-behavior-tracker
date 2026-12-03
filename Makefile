@@ -29,7 +29,7 @@ test:
 	@echo "Testing health endpoint..."
 	@curl -s http://localhost:5000/health | python -m json.tool
 	@echo "\nTesting analytics summary..."
-	@curl -s http://localhost:5000/api/analytics/summary | python -m json.tool
+	@curl -s -H "X-API-Key: $$ANALYTICS_API_KEY" http://localhost:5000/api/analytics/summary | python -m json.tool
 
 clean:
 	docker-compose down -v

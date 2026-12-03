@@ -3,6 +3,7 @@ import pytest
 
 import app as app_module
 from app import APIRequest, Project, app, db, flush_logs
+from tests.conftest import AUTH_HEADERS
 
 ADMIN = {'Authorization': 'Bearer test-admin'}
 
@@ -134,4 +135,4 @@ def test_ingest_queue_full_returns_503(client, monkeypatch):
     resp = client.post('/api/ingest', headers={'X-API-Key': key}, json={'events': [_event()]})
     assert resp.status_code == 503
     assert resp.headers['Retry-After'] == '5'
-    assert client.get('/api/analytics/logger-status').get_json()['dropped_count'] >= 1
+    assert client.get('/api/analytics/logger-status', headers=AUTH_HEADERS).get_json()['dropped_count'] >= 1

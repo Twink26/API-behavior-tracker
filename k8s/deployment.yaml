@@ -57,6 +57,11 @@ spec:
             configMapKeyRef:
               name: api-tracker-config
               key: CLOUDWATCH_LOG_STREAM
+        - name: ANALYTICS_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: api-tracker-secrets
+              key: ANALYTICS_API_KEY
         resources:
           requests:
             memory: "256Mi"

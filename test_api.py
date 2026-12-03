@@ -3,12 +3,14 @@
 Simple test script to generate sample API requests for testing the tracker
 """
 
+import os
 import requests
 import time
 import random
 from datetime import datetime
 
 BASE_URL = "http://localhost:5000"
+HEADERS = {"X-API-Key": os.getenv("ANALYTICS_API_KEY", "")}
 
 def test_health():
     """Test health endpoint"""
@@ -32,7 +34,7 @@ def generate_sample_requests():
     for i in range(20):
         endpoint = random.choice(endpoints)
         try:
-            response = requests.get(f"{BASE_URL}{endpoint}")
+            response = requests.get(f"{BASE_URL}{endpoint}", headers=HEADERS)
             print(f"Request {i+1}: {endpoint} - Status: {response.status_code}")
             time.sleep(0.5)  # Small delay
         except Exception as e:
@@ -55,7 +57,7 @@ def test_analytics():
     for name, endpoint in endpoints.items():
         print(f"\n{name}:")
         try:
-            response = requests.get(f"{BASE_URL}{endpoint}")
+            response = requests.get(f"{BASE_URL}{endpoint}", headers=HEADERS)
             if response.status_code == 200:
                 data = response.json()
                 print(f"  Status: {response.status_code}")
