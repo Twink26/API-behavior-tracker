@@ -62,10 +62,17 @@ LOG_FLUSH_SECONDS = float(os.getenv('LOG_FLUSH_SECONDS', '2'))
 LOG_WRITE_ATTEMPTS = max(1, int(os.getenv('LOG_WRITE_ATTEMPTS', '3')))
 
 # Database configuration
-app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
-    'DATABASE_URL',
-    'postgresql+psycopg2://api_tracker:password@localhost:5432/api_tracker'
-)
+def _database_url():
+    """DATABASE_URL, accepting the postgres:// form some hosts hand out (SQLAlchemy needs postgresql://)."""
+    url = os.getenv('DATABASE_URL', 'postgresql+psycopg2://api_tracker:password@localhost:5432/api_tracker')
+    if url.startswith('postgres://'):
+        url = 'postgresql://' + url[len('postgres://'):]
+    return url
+
+
+app.config['SQLALCHEMY_DATABASE_URI'] = _database_url()
+# Hosted databases drop idle connections; check before use instead of failing a request
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True, 'pool_recycle': 300}
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 app.config['MAX_CONTENT_LENGTH'] = int(os.getenv('MAX_CONTENT_LENGTH', str(1024 * 1024)))
 

@@ -164,3 +164,11 @@ def test_postgres_buckets_do_not_depend_on_session_timezone():
         assert 'date_trunc' not in sql
         assert 'EXTRACT(epoch FROM api_requests.timestamp)' in sql
         assert sql.startswith('to_timestamp(floor(') and sql.endswith(f') * {step})')
+
+
+def test_postgres_scheme_alias_is_accepted(monkeypatch):
+    """Some hosts give postgres://, which SQLAlchemy rejects; it must become postgresql://."""
+    monkeypatch.setenv('DATABASE_URL', 'postgres://u:p@db.example:5432/x')
+    assert app_module._database_url() == 'postgresql://u:p@db.example:5432/x'
+    monkeypatch.setenv('DATABASE_URL', 'postgresql://u:p@h/x')
+    assert app_module._database_url() == 'postgresql://u:p@h/x'

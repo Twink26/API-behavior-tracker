@@ -184,6 +184,18 @@ The dashboard's **Alerts** card lists every rule and the recent activity. When a
 
 ## Quick Start
 
+### Deploy to Render
+
+`render.yaml` sets up the app (from the Dockerfile) and a PostgreSQL database.
+
+1. In [Render](https://dashboard.render.com): **New → Blueprint**, connect this GitHub repo and click **Apply**.
+2. When the deploy is live, open the web service's **Environment** tab and copy the generated `ANALYTICS_API_KEY` (for the dashboard) and `ADMIN_TOKEN` (for creating projects and alerts).
+3. Open `https://<your-service>.onrender.com/dashboard` and enter the analytics key.
+
+Tables are created automatically on the first request. Every push to `main` redeploys.
+
+Both plans in `render.yaml` are **free**. A free web service sleeps after about 15 minutes without traffic, which pauses the alert checks and makes the first request after a sleep slow. A free database is deleted after 30 days. For real monitoring, change the plans to paid ones in `render.yaml` or in the Render dashboard.
+
 ### Local Development with Docker Compose
 
 1. **Clone and navigate to the project**:

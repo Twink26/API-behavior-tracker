@@ -1,0 +1,35 @@
+# Render Blueprint: creates the web app and its PostgreSQL database.
+# In Render: New > Blueprint > pick this repo > Apply.
+# Free plans cost nothing, but the free web app sleeps after ~15 min idle (alert checks
+# pause while asleep) and a free database expires after 30 days. Switch both
+# plans to paid ones (e.g. starter / basic-256mb) for real monitoring.
+services:
+  - type: web
+    name: api-behavior-tracker
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: api-tracker-db
+          property: connectionString
+      # Random secrets generated once by Render; read them in the service's Environment tab
+      - key: ANALYTICS_API_KEY
+        generateValue: true
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: WEB_CONCURRENCY
+        value: "2"
+      - key: ALERT_CHECK_SECONDS
+        value: "60"
+
+databases:
+  - name: api-tracker-db
+    plan: free
+    region: singapore
+    databaseName: api_tracker
+    user: api_tracker

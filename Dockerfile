@@ -23,8 +23,10 @@ COPY landing ./landing
 # Make sure scripts in .local are usable
 ENV PATH=/root/.local/bin:$PATH
 
-# Expose port
+# Hosts like Render set PORT; default to 5000 for docker compose / Kubernetes
+ENV PORT=5000
 EXPOSE 5000
 
-# Use gunicorn for production
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "4", "--timeout", "120", "app:app"]
+# Use gunicorn for production. WEB_CONCURRENCY = worker processes (default 2, fits 512 MB).
+# exec so gunicorn gets SIGTERM directly and can shut down cleanly (flushing queued logs)
+CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:${PORT} --workers ${WEB_CONCURRENCY:-2} --timeout 120 --access-logfile - app:app"]
