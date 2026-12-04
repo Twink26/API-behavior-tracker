@@ -96,6 +96,27 @@
     .meter{width:56px;height:8px;border-radius:99px;background:var(--soft);overflow:hidden}
     .meter i{display:block;height:100%;border-radius:99px;background:#e5603d}
 
+    /* alerts */
+    .alerts,.events{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+    .alert{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:6px 14px;padding:12px 14px;border-radius:18px;background:var(--soft)}
+    .alert.firing{background:color-mix(in srgb,var(--coral) 16%,var(--card));box-shadow:0 0 0 1.5px color-mix(in srgb,var(--coral) 45%,transparent) inset}
+    .alert b{font:600 16px/1.2 var(--head);display:block;overflow-wrap:anywhere}
+    .alert .cond{color:var(--mute);font-weight:600;font-size:14px}
+    .alert .now{text-align:right;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
+    .alert .now small{display:block;color:var(--mute);font-weight:600;font-size:12.5px}
+    .pill{display:inline-flex;align-items:center;gap:6px;min-width:92px;justify-content:center;padding:4px 12px;border-radius:99px;font-weight:800;font-size:13px;white-space:nowrap}
+    .pill.firing{background:#c4502e;color:#fff}
+    .pill.ok{background:color-mix(in srgb,#2a9d8f 18%,var(--card));color:light-dark(#1d6f65,#7fd6c9)}
+    .pill.paused,.pill.waiting{background:var(--card);color:var(--mute);box-shadow:0 0 0 1.5px var(--line) inset}
+    .events-h{font:600 15px var(--head);margin:18px 0 8px;color:var(--mute)}
+    .events li{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;font-size:14px;padding:6px 2px;border-bottom:1.5px dashed var(--line)}
+    .events li:last-child{border-bottom:0}
+    .events .what{font-weight:800}
+    .events .when,.events .note{color:var(--mute);font-weight:600}
+    .events .note.bad{color:var(--coral-ink)}
+    .fire-badge{display:inline-flex;align-items:center;gap:6px;margin-top:8px;padding:4px 12px;border-radius:99px;background:#c4502e;color:#fff;font-weight:800;font-size:14px;text-decoration:none}
+    @media (max-width:560px){.alert{grid-template-columns:minmax(0,1fr) auto}.alert .pill{grid-column:1/-1;justify-self:start}}
+
     /* key gate */
     .gate{max-width:440px;margin:64px auto;text-align:center;display:grid;gap:14px;justify-items:center;padding:32px 28px}
     .gate .pip{width:96px;margin-top:-80px;animation:peek 5s ease-in-out infinite}
@@ -179,6 +200,7 @@
         <div>
           <h1>Here's how your APIs are doing</h1>
           <p id="scopeLine">Loading…</p>
+          <a class="fire-badge" id="firingBadge" href="#alertsCard" hidden></a>
         </div>
       </div>
 
@@ -189,6 +211,16 @@
         <div class="tile"><small>p95 latency</small><b id="p95Latency">—</b></div>
         <div class="tile"><small>Unique endpoints</small><b id="uniqueEndpoints">—</b></div>
       </div>
+
+      <section class="card" id="alertsCard">
+        <div class="card-h"><h2>Alerts</h2><span id="alertsNote">All projects</span></div>
+        <div id="alertsEmpty" class="empty" hidden>No alert rules yet. An admin can add one with <code>POST /api/alerts</code> (see the README).</div>
+        <ul id="alertList" class="alerts" aria-label="Alert rules"></ul>
+        <div id="alertEventsWrap" hidden>
+          <h3 class="events-h">Recent activity</h3>
+          <ul id="alertEvents" class="events"></ul>
+        </div>
+      </section>
 
       <section class="card">
         <div class="card-h"><h2>Requests over time</h2><span id="timeseriesNote"></span></div>
@@ -616,11 +648,108 @@
       setText('scopeLine', scope + ' · ' + RANGE_NAMES[hours()] + ' · updated ' + timeFmt.format(new Date()));
     }
 
+    // ---- Alerts (rules are global, not filtered by the project picker) ----
+    const ALERT_PILLS = {
+      firing: ['firing', '● Firing'],
+      ok: ['ok', '✓ OK'],
+      paused: ['paused', 'Paused'],
+      waiting: ['waiting', '… Waiting']
+    };
+
+    function fmtAlertValue(v, unit) {
+      return unit === '%' ? Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 }) + '%' : fmtMs(v);
+    }
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text != null) node.textContent = text;
+      return node;
+    }
+
+    function renderAlertRule(rule) {
+      // 'waiting' = checked, but below min_requests so no verdict yet
+      let state = rule.state;
+      if (state === 'ok' && rule.last_value == null) state = 'waiting';
+      const li = el('li', 'alert' + (state === 'firing' ? ' firing' : ''));
+      const pill = ALERT_PILLS[state] || ALERT_PILLS.ok;
+      li.append(el('span', 'pill ' + pill[0], pill[1]));
+
+      const text = el('div');
+      text.append(el('b', null, rule.name));
+      text.append(el('span', 'cond', rule.metric_label + ' above ' + fmtAlertValue(rule.threshold, rule.unit) +
+        ' · last ' + rule.window_minutes + ' min · ' + rule.project_name));
+      li.append(text);
+
+      const now = el('div', 'now');
+      if (!rule.is_active) {
+        now.textContent = '—';
+      } else if (rule.last_value != null) {
+        now.textContent = fmtAlertValue(rule.last_value, rule.unit);
+        now.append(el('small', null, 'now, ' + Number(rule.last_request_count).toLocaleString() + ' requests'));
+      } else if (rule.last_checked_at) {
+        now.textContent = Number(rule.last_request_count || 0).toLocaleString() + ' requests';
+        now.append(el('small', null, 'needs ' + Number(rule.min_requests).toLocaleString() + ' to judge'));
+      } else {
+        now.textContent = 'Not checked yet';
+      }
+      li.append(now);
+      return li;
+    }
+
+    function renderAlertEvent(ev, unitByRule) {
+      const li = el('li');
+      const fired = ev.state === 'firing';
+      li.append(el('span', 'what', (fired ? '🔴 Fired' : '✅ Resolved') + ' · ' + ev.rule_name));
+      const unit = unitByRule[ev.rule_id];
+      if (unit) li.append(el('span', null, fmtAlertValue(ev.value, unit) + (fired ? ' > ' : ' ≤ ') + fmtAlertValue(ev.threshold, unit)));
+      const at = new Date(ev.created_at);
+      li.append(el('span', 'when', dayFmt.format(at) + ', ' + timeFmt.format(at)));
+      if (ev.delivered === true) li.append(el('span', 'note', 'webhook sent'));
+      if (ev.delivered === false) li.append(el('span', 'note bad', 'webhook failed' + (ev.delivery_error ? ': ' + ev.delivery_error : '')));
+      return li;
+    }
+
+    async function loadAlerts() {
+      const list = document.getElementById('alertList');
+      const badge = document.getElementById('firingBadge');
+      try {
+        const [data, evData] = await Promise.all([getJson('/api/alerts'), getJson('/api/alerts/events?limit=8')]);
+        const rules = data.rules || [];
+        const every = Number(data.check_seconds || 0);
+        setText('alertsNote', 'All projects · ' + (every <= 0 ? 'background checks off'
+          : every % 60 === 0 ? 'checked every ' + (every === 60 ? 'minute' : every / 60 + ' minutes')
+          : 'checked every ' + every + ' s'));
+        // Firing first, then by name
+        rules.sort(function (a, b) {
+          return (b.state === 'firing') - (a.state === 'firing') || a.name.localeCompare(b.name);
+        });
+        list.replaceChildren.apply(list, rules.map(renderAlertRule));
+        showEmpty('alertsEmpty', list, rules.length === 0);
+
+        const unitByRule = {};
+        rules.forEach(function (r) { unitByRule[r.id] = r.unit; });
+        const events = evData.events || [];
+        const evList = document.getElementById('alertEvents');
+        evList.replaceChildren.apply(evList, events.map(function (ev) { return renderAlertEvent(ev, unitByRule); }));
+        document.getElementById('alertEventsWrap').hidden = events.length === 0;
+
+        const firing = data.firing_count || 0;
+        badge.hidden = firing === 0;
+        badge.textContent = '● ' + firing + (firing === 1 ? ' alert firing' : ' alerts firing');
+      } catch (err) {
+        badge.hidden = true;
+        document.getElementById('alertsEmpty').textContent = 'Could not load alerts';
+        showEmpty('alertsEmpty', list, true);
+      }
+    }
+
     async function loadDashboard() {
       const h = hours();
       applyChartDefaults();
       updateScopeLine();
       setText('timeseriesNote', timeseriesScale(Number(h)).note);
+      loadAlerts();
 
       // 1) Summary cards — fields from GET /api/analytics/summary
       try {

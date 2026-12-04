@@ -10,13 +10,17 @@ import logging
 import atexit
 import hashlib
 import hmac
+import json
 import math
 import queue
 import secrets
 import signal
 import threading
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone, timedelta
 from functools import wraps
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify, render_template, send_from_directory
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
@@ -37,6 +41,7 @@ SKIP_LOG_PATHS = [
     '/api/analytics',
     '/api/ingest',
     '/api/projects',
+    '/api/alerts',
 ]
 
 # Files browsers and crawlers request on their own. Logging them would add a 404
@@ -393,6 +398,7 @@ def log_request():
             logger.info("Database tables initialized")
         except Exception as e:
             logger.debug("Database not ready yet: %s", e)
+    _ensure_alert_worker()
     # Start the clock after setup so table creation isn't billed to this request
     request.start_time = time.perf_counter()
 
@@ -600,6 +606,33 @@ def ingest():
 
 
 # Analytics Endpoints
+def _normalize_scope(raw):
+    """Validate a project scope value. Returns (scope, None) or (None, (message, status)).
+
+    '' or 'all' -> 'all'; 'self' -> the tracker's own traffic; digits -> an existing project id.
+    """
+    raw = ('' if raw is None else str(raw)).strip().lower()
+    if raw in ('', 'all'):
+        return 'all', None
+    if raw == 'self':
+        return 'self', None
+    if not (raw.isascii() and raw.isdigit()) or len(raw) > 18:
+        return None, ("'project' must be a project id, 'self' or 'all'", 400)
+    if db.session.get(Project, int(raw)) is None:
+        return None, ('project not found', 404)
+    return str(int(raw)), None
+
+
+def _scope_filters(scope, time_threshold):
+    """Filters for a normalized scope plus the time window."""
+    filters = [APIRequest.timestamp >= time_threshold]
+    if scope == 'self':
+        filters.append(APIRequest.project_id.is_(None))
+    elif scope != 'all':
+        filters.append(APIRequest.project_id == int(scope))
+    return filters
+
+
 def _scope(time_threshold):
     """Filters for the time window plus the optional ?project= scope.
 
@@ -607,18 +640,10 @@ def _scope(time_threshold):
     a project id -> that project's events.
     Returns (filters, None) or (None, error response).
     """
-    filters = [APIRequest.timestamp >= time_threshold]
-    raw = (request.args.get('project') or '').strip().lower()
-    if raw in ('', 'all'):
-        return filters, None
-    if raw == 'self':
-        return filters + [APIRequest.project_id.is_(None)], None
-    if not (raw.isascii() and raw.isdigit()) or len(raw) > 18:
-        return None, (jsonify({'error': "'project' must be a project id, 'self' or 'all'"}), 400)
-    project_id = int(raw)
-    if db.session.get(Project, project_id) is None:
-        return None, (jsonify({'error': 'project not found'}), 404)
-    return filters + [APIRequest.project_id == project_id], None
+    scope, err = _normalize_scope(request.args.get('project'))
+    if err:
+        return None, (jsonify({'error': err[0]}), err[1])
+    return _scope_filters(scope, time_threshold), None
 
 
 @app.route('/api/projects', methods=['GET'])
@@ -1023,6 +1048,412 @@ def get_recent_requests():
         'count': len(requests),
         'requests': [r.to_dict() for r in requests]
     }), 200
+
+
+# ---------------------------------------------------------------------------
+# Alerts: rules checked in the background; webhook on firing and on recovery
+# ---------------------------------------------------------------------------
+# Seconds between background checks; 0 turns the checker off (use POST /api/alerts/check)
+ALERT_CHECK_SECONDS = float(os.getenv('ALERT_CHECK_SECONDS', '60'))
+ALERT_WEBHOOK_TIMEOUT = float(os.getenv('ALERT_WEBHOOK_TIMEOUT', '5'))
+
+# metric -> (label, unit)
+ALERT_METRICS = {
+    'server_error_rate': ('5xx rate', '%'),
+    'error_rate': ('Error rate', '%'),
+    'p95_latency': ('p95 latency', 'ms'),
+    'avg_latency': ('Avg latency', 'ms'),
+}
+
+
+class AlertRule(db.Model):
+    """Fire when a metric over the last window_minutes goes above threshold."""
+    __tablename__ = 'alert_rules'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False)
+    scope = db.Column(db.String(20), nullable=False, default='all')  # 'all' | 'self' | project id
+    metric = db.Column(db.String(30), nullable=False)
+    threshold = db.Column(db.Float, nullable=False)
+    window_minutes = db.Column(db.Integer, nullable=False, default=5)
+    min_requests = db.Column(db.Integer, nullable=False, default=20)
+    webhook_url = db.Column(db.String(1000), nullable=True)
+    is_active = db.Column(db.Boolean, nullable=False, default=True)
+    state = db.Column(db.String(10), nullable=False, default='ok')  # 'ok' | 'firing'
+    last_value = db.Column(db.Float, nullable=True)
+    last_request_count = db.Column(db.Integer, nullable=True)
+    last_checked_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    last_changed_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False,
+                           default=lambda: datetime.now(timezone.utc))
+
+
+class AlertEvent(db.Model):
+    """A rule changing state (firing or resolved), and whether its webhook was delivered."""
+    __tablename__ = 'alert_events'
+
+    id = db.Column(db.Integer, primary_key=True)
+    rule_id = db.Column(db.Integer, db.ForeignKey('alert_rules.id'), nullable=False, index=True)
+    state = db.Column(db.String(10), nullable=False)  # 'firing' | 'resolved'
+    value = db.Column(db.Float, nullable=False)
+    threshold = db.Column(db.Float, nullable=False)
+    request_count = db.Column(db.Integer, nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, index=True,
+                           default=lambda: datetime.now(timezone.utc))
+    delivered = db.Column(db.Boolean, nullable=True)  # None = rule has no webhook
+    delivery_error = db.Column(db.String(300), nullable=True)
+
+
+def _alert_measure(rule, now):
+    """(value, request_count) for the rule's window; value is None below min_requests."""
+    filters = _scope_filters(rule.scope, now - timedelta(minutes=rule.window_minutes))
+    total, errors, server_errors, avg = db.session.query(
+        func.count(APIRequest.id),
+        _count_where(APIRequest.status_code >= 400),
+        _count_where(APIRequest.status_code >= 500),
+        func.avg(APIRequest.latency_ms),
+    ).filter(*filters).one()
+    total = int(total or 0)
+    if total == 0 or total < rule.min_requests:
+        return None, total
+    if rule.metric == 'server_error_rate':
+        return _percent(server_errors, total), total
+    if rule.metric == 'error_rate':
+        return _percent(errors, total), total
+    if rule.metric == 'avg_latency':
+        return _round2(avg), total
+    if _is_postgres():
+        return _round2(db.session.query(_pg_percentile(0.95)).filter(*filters).scalar()), total
+    lats = [row[0] for row in db.session.query(APIRequest.latency_ms).filter(*filters).all()]
+    return _python_percentile(lats, 0.95), total
+
+
+def _scope_name(scope):
+    if scope == 'all':
+        return 'All traffic'
+    if scope == 'self':
+        return 'This tracker'
+    project = db.session.get(Project, int(scope))
+    return project.name if project else f'Project {scope}'
+
+
+def _fmt_value(value, unit):
+    return f'{value:g}%' if unit == '%' else f'{value:g} ms'
+
+
+def _alert_payload(rule, event):
+    """JSON body for the webhook. 'text' makes it work as a Slack/Discord-style message."""
+    label, unit = ALERT_METRICS[rule['metric']]
+    icon, word = ('🔴', 'FIRING') if event['state'] == 'firing' else ('✅', 'RESOLVED')
+    text = (f"{icon} {word}: {rule['name']} ({rule['scope_name']}). {label} "
+            f"{_fmt_value(event['value'], unit)} "
+            f"{'>' if event['state'] == 'firing' else '≤'} {_fmt_value(event['threshold'], unit)} "
+            f"over the last {rule['window_minutes']} min ({event['request_count']} requests)")
+    return {
+        'text': text,
+        'content': text,  # Discord
+        'alert': {
+            'rule_id': rule['id'],
+            'name': rule['name'],
+            'state': event['state'],
+            'metric': rule['metric'],
+            'value': event['value'],
+            'threshold': event['threshold'],
+            'unit': unit,
+            'window_minutes': rule['window_minutes'],
+            'project': rule['scope'],
+            'project_name': rule['scope_name'],
+            'request_count': event['request_count'],
+            'at': event['at'],
+        },
+    }
+
+
+def _post_webhook(url, payload):
+    """POST JSON; returns (delivered, error message or None). Never raises."""
+    body = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(url, data=body, method='POST', headers={
+        'Content-Type': 'application/json',
+        'User-Agent': 'api-behavior-tracker-alerts',
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=ALERT_WEBHOOK_TIMEOUT) as resp:
+            if 200 <= resp.status < 300:
+                return True, None
+            return False, f'HTTP {resp.status}'
+    except urllib.error.HTTPError as e:
+        return False, f'HTTP {e.code}'
+    except Exception as e:  # timeouts, DNS, refused connections...
+        return False, str(e)[:300] or e.__class__.__name__
+
+
+def evaluate_alerts(now=None):
+    """Check every active rule once. Returns the events created (as dicts).
+
+    A state change is claimed with UPDATE ... WHERE state = <old state>, so when
+    several processes check at once only one records it and sends the webhook.
+    """
+    now = now or datetime.now(timezone.utc)
+    created = []
+    with app.app_context():
+        for rule in AlertRule.query.filter_by(is_active=True).order_by(AlertRule.id).all():
+            try:
+                value, count = _alert_measure(rule, now)
+                prev = rule.state
+                new = prev if value is None else ('firing' if value > rule.threshold else 'ok')
+                snapshot = {
+                    'id': rule.id, 'name': rule.name, 'metric': rule.metric,
+                    'scope': rule.scope, 'scope_name': _scope_name(rule.scope),
+                    'window_minutes': rule.window_minutes, 'webhook_url': rule.webhook_url,
+                }
+                AlertRule.query.filter_by(id=rule.id).update(
+                    {'last_value': value, 'last_request_count': count, 'last_checked_at': now},
+                    synchronize_session=False)
+                event = None
+                if new != prev:
+                    won = AlertRule.query.filter_by(id=rule.id, state=prev).update(
+                        {'state': new, 'last_changed_at': now}, synchronize_session=False) == 1
+                    if won:
+                        event = AlertEvent(rule_id=rule.id,
+                                           state='firing' if new == 'firing' else 'resolved',
+                                           value=value, threshold=rule.threshold,
+                                           request_count=count, created_at=now)
+                        db.session.add(event)
+                db.session.commit()
+            except Exception:
+                logger.exception("Alert check failed for rule %s", rule.id)
+                db.session.rollback()
+                continue
+            if event is None:
+                continue
+            info = {'id': event.id, 'state': event.state, 'value': event.value,
+                    'threshold': event.threshold, 'request_count': event.request_count,
+                    'at': now.isoformat()}
+            if snapshot['webhook_url']:
+                delivered, error = _post_webhook(snapshot['webhook_url'],
+                                                 _alert_payload(snapshot, info))
+                AlertEvent.query.filter_by(id=event.id).update(
+                    {'delivered': delivered, 'delivery_error': error}, synchronize_session=False)
+                db.session.commit()
+                info.update(delivered=delivered, delivery_error=error)
+                if not delivered:
+                    logger.warning("Alert webhook for rule %s failed: %s", rule.id, error)
+            created.append(dict(info, rule_id=snapshot['id'], name=snapshot['name']))
+    return created
+
+
+_alert_thread = None
+
+
+def _alert_worker():
+    while not _stop_event.wait(ALERT_CHECK_SECONDS):
+        try:
+            evaluate_alerts()
+        except Exception:
+            logger.exception("Alert check failed")
+
+
+def _ensure_alert_worker():
+    """Start the background checker once per process (lazy, like the log worker)."""
+    global _alert_thread
+    if ALERT_CHECK_SECONDS <= 0 or _alert_thread is not None:
+        return
+    with _worker_lock:
+        if _alert_thread is None:
+            _alert_thread = threading.Thread(target=_alert_worker, name='alert-checker', daemon=True)
+            _alert_thread.start()
+
+
+def _webhook_host(url):
+    return urlparse(url).hostname if url else None
+
+
+def _rule_to_dict(rule):
+    label, unit = ALERT_METRICS.get(rule.metric, (rule.metric, ''))
+    return {
+        'id': rule.id,
+        'name': rule.name,
+        'project': rule.scope,
+        'project_name': _scope_name(rule.scope),
+        'metric': rule.metric,
+        'metric_label': label,
+        'unit': unit,
+        'threshold': rule.threshold,
+        'window_minutes': rule.window_minutes,
+        'min_requests': rule.min_requests,
+        'is_active': rule.is_active,
+        'state': rule.state if rule.is_active else 'paused',
+        'last_value': rule.last_value,
+        'last_request_count': rule.last_request_count,
+        'last_checked_at': _aware_utc(rule.last_checked_at).isoformat() if rule.last_checked_at else None,
+        'last_changed_at': _aware_utc(rule.last_changed_at).isoformat() if rule.last_changed_at else None,
+        # Webhook URLs are secrets (anyone holding one can post to the channel): host only
+        'webhook_host': _webhook_host(rule.webhook_url),
+        'created_at': _aware_utc(rule.created_at).isoformat(),
+    }
+
+
+def _is_number(v):
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def _is_int(v):
+    return not isinstance(v, bool) and isinstance(v, int)
+
+
+def _parse_rule(data, existing=None):
+    """Validate a create (existing=None) or partial update. Returns (fields, None) or (None, (msg, status))."""
+    if not isinstance(data, dict):
+        return None, ('body must be a JSON object', 400)
+    allowed = {'name', 'project', 'metric', 'threshold', 'window_minutes',
+               'min_requests', 'webhook_url', 'is_active'}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        return None, (f"unknown field(s): {', '.join(unknown)}", 400)
+    if existing is None:
+        missing = [f for f in ('name', 'metric', 'threshold') if f not in data]
+        if missing:
+            return None, (f"missing field(s): {', '.join(missing)}", 400)
+    out = {}
+    if 'name' in data:
+        name = data['name']
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+            return None, ("'name' must be a non-empty string up to 100 chars", 400)
+        out['name'] = name.strip()
+    if 'metric' in data:
+        if data['metric'] not in ALERT_METRICS:
+            return None, (f"'metric' must be one of: {', '.join(ALERT_METRICS)}", 400)
+        out['metric'] = data['metric']
+    if 'threshold' in data:
+        if not _is_number(data['threshold']) or data['threshold'] < 0:
+            return None, ("'threshold' must be a non-negative number", 400)
+        out['threshold'] = float(data['threshold'])
+    metric = out.get('metric', existing.metric if existing else None)
+    threshold = out.get('threshold', existing.threshold if existing else None)
+    if ALERT_METRICS[metric][1] == '%' and threshold > 100:
+        return None, ("'threshold' for a rate is a percentage (0-100)", 400)
+    if 'window_minutes' in data:
+        if not _is_int(data['window_minutes']) or not 1 <= data['window_minutes'] <= 1440:
+            return None, ("'window_minutes' must be an integer 1-1440", 400)
+        out['window_minutes'] = data['window_minutes']
+    if 'min_requests' in data:
+        if not _is_int(data['min_requests']) or not 1 <= data['min_requests'] <= 1_000_000:
+            return None, ("'min_requests' must be an integer 1-1000000", 400)
+        out['min_requests'] = data['min_requests']
+    if 'project' in data:
+        scope, err = _normalize_scope(data['project'])
+        if err:
+            return None, err
+        out['scope'] = scope
+    if 'webhook_url' in data:
+        url = data['webhook_url']
+        if url in (None, ''):
+            out['webhook_url'] = None
+        else:
+            parsed = urlparse(url) if isinstance(url, str) else None
+            if (parsed is None or parsed.scheme not in ('http', 'https')
+                    or not parsed.hostname or len(url) > 1000):
+                return None, ("'webhook_url' must be an http(s) URL up to 1000 chars", 400)
+            out['webhook_url'] = url
+    if 'is_active' in data:
+        if not isinstance(data['is_active'], bool):
+            return None, ("'is_active' must be true or false", 400)
+        out['is_active'] = data['is_active']
+    return out, None
+
+
+def _admin_required():
+    return jsonify({'error': 'admin authorization required'}), 401
+
+
+@app.route('/api/alerts', methods=['GET'])
+@require_api_key
+def list_alerts():
+    """Alert rules and their current state (webhook URLs are never returned)."""
+    rules = [_rule_to_dict(r) for r in AlertRule.query.order_by(AlertRule.id).all()]
+    return jsonify({
+        'firing_count': sum(1 for r in rules if r['state'] == 'firing'),
+        'check_seconds': ALERT_CHECK_SECONDS,  # 0 = background checks are off
+        'rules': rules,
+    }), 200
+
+
+@app.route('/api/alerts/events', methods=['GET'])
+@require_api_key
+def list_alert_events():
+    """Most recent firing/resolved events, newest first."""
+    limit = max(1, min(request.args.get('limit', 20, type=int), 200))
+    rows = db.session.query(AlertEvent, AlertRule.name).join(
+        AlertRule, AlertRule.id == AlertEvent.rule_id
+    ).order_by(desc(AlertEvent.created_at), desc(AlertEvent.id)).limit(limit).all()
+    return jsonify({'events': [
+        {
+            'id': e.id,
+            'rule_id': e.rule_id,
+            'rule_name': name,
+            'state': e.state,
+            'value': e.value,
+            'threshold': e.threshold,
+            'request_count': e.request_count,
+            'created_at': _aware_utc(e.created_at).isoformat(),
+            'delivered': e.delivered,
+            'delivery_error': e.delivery_error,
+        }
+        for e, name in rows
+    ]}), 200
+
+
+@app.route('/api/alerts', methods=['POST'])
+def create_alert():
+    if not _admin_ok():
+        return _admin_required()
+    fields, err = _parse_rule(request.get_json(silent=True))
+    if err:
+        return jsonify({'error': err[0]}), err[1]
+    rule = AlertRule(**fields)
+    db.session.add(rule)
+    db.session.commit()
+    return jsonify(_rule_to_dict(rule)), 201
+
+
+@app.route('/api/alerts/<int:rule_id>', methods=['PATCH'])
+def update_alert(rule_id):
+    if not _admin_ok():
+        return _admin_required()
+    rule = db.session.get(AlertRule, rule_id)
+    if rule is None:
+        return jsonify({'error': 'alert not found'}), 404
+    fields, err = _parse_rule(request.get_json(silent=True), existing=rule)
+    if err:
+        return jsonify({'error': err[0]}), err[1]
+    for key, value in fields.items():
+        setattr(rule, key, value)
+    if fields.get('is_active') is False:
+        # Pausing forgets the current state, so resuming notifies again if still breaching
+        rule.state = 'ok'
+    db.session.commit()
+    return jsonify(_rule_to_dict(rule)), 200
+
+
+@app.route('/api/alerts/<int:rule_id>', methods=['DELETE'])
+def delete_alert(rule_id):
+    if not _admin_ok():
+        return _admin_required()
+    rule = db.session.get(AlertRule, rule_id)
+    if rule is None:
+        return jsonify({'error': 'alert not found'}), 404
+    AlertEvent.query.filter_by(rule_id=rule_id).delete(synchronize_session=False)
+    db.session.delete(rule)
+    db.session.commit()
+    return '', 204
+
+
+@app.route('/api/alerts/check', methods=['POST'])
+def check_alerts_now():
+    """Run one check right away (for testing a rule, or driving checks from cron)."""
+    if not _admin_ok():
+        return _admin_required()
+    return jsonify({'events': evaluate_alerts()}), 200
 
 
 if __name__ == '__main__':

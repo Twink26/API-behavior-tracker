@@ -8,6 +8,9 @@ import pytest
 # Make the project root importable (so "from app import ..." works)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
+# No background alert checker in tests (they call evaluate_alerts() directly)
+os.environ['ALERT_CHECK_SECONDS'] = '0'
+
 # Never use the real database: TEST_DATABASE_URL, or a temp SQLite file
 if os.environ.get('TEST_DATABASE_URL'):
     os.environ['DATABASE_URL'] = os.environ['TEST_DATABASE_URL']

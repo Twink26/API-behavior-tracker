@@ -111,6 +111,20 @@ def test_first_request_latency_excludes_table_setup(client):
         assert APIRequest.query.one().latency_ms < 250
 
 
+def _record():
+    return {'endpoint': '/r', 'method': 'GET', 'status_code': 200, 'latency_ms': 1.0,
+            'timestamp': datetime.now(timezone.utc), 'ip_address': None, 'user_agent': None}
+
+
+def _wait_for(check, seconds=3):
+    """The background log worker may also be retrying, so wait for the outcome."""
+    deadline = time.time() + seconds
+    while not check() and time.time() < deadline:
+        flush_logs()
+        time.sleep(0.05)
+    return check()
+
+
 def test_failed_write_is_retried(client):
     """A transient DB error must not lose the batch."""
     real = app_module._write_batch
@@ -122,19 +136,20 @@ def test_failed_write_is_retried(client):
             raise RuntimeError('db blip')
         real(records)
 
+    def written():
+        with app.app_context():
+            return APIRequest.query.count() == 1
+
     with patch.object(app_module, '_write_batch', flaky):
-        client.get('/users/1')
-        flush_logs()   # fails, records kept for retry
-        flush_logs()   # succeeds
-    with app.app_context():
-        assert APIRequest.query.count() == 1
+        assert app_module._write_or_retry([_record()]) is False  # kept for retry
+        assert _wait_for(written)
+    assert app_module._dropped_count == 0
 
 
 def test_permanently_failed_write_is_counted_as_dropped(client):
     with patch.object(app_module, '_write_batch', side_effect=RuntimeError('db down')):
-        client.get('/users/1')
-        for _ in range(app_module.LOG_WRITE_ATTEMPTS):
-            flush_logs()
+        app_module._write_or_retry([_record()])
+        assert _wait_for(lambda: app_module._dropped_count == 1)
     status = _get(client, '/api/analytics/logger-status')
     assert status['dropped_count'] == 1
     assert status['queue_size'] == 0

@@ -97,6 +97,62 @@ curl "http://localhost:5000/api/analytics/summary?hours=24&project=1" -H "X-API-
 
 `GET /api/projects` (with the analytics key) lists projects as `id`, `name`, `key_prefix`, `is_active` and `created_at`; keys and hashes are never returned. The dashboard's **Project** picker uses it.
 
+## Alerts
+
+An alert rule watches one metric over a recent window and notifies you when it goes **above** a threshold. A rule notifies once when it starts firing and once when it recovers. It does not repeat every minute while the problem lasts.
+
+| Metric | Unit | Meaning |
+|---|---|---|
+| `server_error_rate` | % | 5xx responses (your API failing) |
+| `error_rate` | % | All responses of 400 or higher |
+| `p95_latency` | ms | 95th-percentile response time |
+| `avg_latency` | ms | Average response time |
+
+Create a rule (admin token). This one posts to a Slack incoming webhook when more than 5% of checkout requests fail over 5 minutes:
+
+```bash
+curl -X POST http://localhost:5000/api/alerts \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "Checkout is failing", "project": "1", "metric": "server_error_rate",
+       "threshold": 5, "window_minutes": 5, "min_requests": 20,
+       "webhook_url": "https://hooks.slack.com/services/..."}'
+```
+
+| Field | Required | Notes |
+|---|---|---|
+| `name` | yes | Up to 100 chars |
+| `metric` | yes | One of the metrics above |
+| `threshold` | yes | Fires when the value is **greater** than this; 0-100 for rates |
+| `project` | no | `all` (default), `self` or a project id, the same as `?project=` |
+| `window_minutes` | no | 1-1440, default 5 |
+| `min_requests` | no | Default 20. With fewer requests in the window, the rule waits and keeps its state, so 1 failure out of 2 requests does not fire. |
+| `webhook_url` | no | `http(s)` URL. Without one, the event is still recorded and shown on the dashboard. |
+| `is_active` | no | `false` pauses the rule. Pausing resets it, so resuming notifies again if it is still breaching. |
+
+**Webhook body.** A JSON `POST` whose `text` (Slack) and `content` (Discord) fields hold a readable message, plus an `alert` object with the details:
+
+```json
+{"text": "🔴 FIRING: Checkout is failing (checkout-api). 5xx rate 25% > 5% over the last 5 min (40 requests)",
+ "alert": {"rule_id": 1, "name": "Checkout is failing", "state": "firing", "metric": "server_error_rate",
+           "value": 25.0, "threshold": 5.0, "unit": "%", "window_minutes": 5, "project": "1",
+           "project_name": "checkout-api", "request_count": 40, "at": "2026-12-04T10:41:12+00:00"}}
+```
+
+Delivery is attempted once, with a timeout of `ALERT_WEBHOOK_TIMEOUT`. The result (`delivered`, `delivery_error`) is stored on the event and shown on the dashboard.
+
+| Endpoint | Auth | |
+|---|---|---|
+| `GET /api/alerts` | analytics key | Rules with current state (`ok`, `firing`, `paused`), last value and `firing_count`. Only the webhook host is returned, never the URL. |
+| `GET /api/alerts/events?limit=20` | analytics key | Recent firing/resolved events, newest first |
+| `POST /api/alerts` | admin | Create a rule |
+| `PATCH /api/alerts/<id>` | admin | Change any field |
+| `DELETE /api/alerts/<id>` | admin | Delete a rule and its events |
+| `POST /api/alerts/check` | admin | Check every rule now, for testing a rule or running checks from cron |
+
+**How checks run.** Each app process runs a background checker every `ALERT_CHECK_SECONDS` (default 60). With several Gunicorn workers, each one checks. A state change is recorded with `UPDATE ... WHERE state = <old state>`, so only one process wins it and sends the webhook. To run checks only from cron, set `ALERT_CHECK_SECONDS=0` and call `POST /api/alerts/check`.
+
+The dashboard's **Alerts** card lists every rule and the recent activity. When anything is firing, a badge appears under the greeting.
+
 ## Architecture
 
 ```
@@ -309,6 +365,9 @@ CREATE INDEX idx_timestamp ON api_requests(timestamp);
 - `AWS_SECRET_ACCESS_KEY`: AWS secret key for CloudWatch
 - `CLOUDWATCH_LOG_GROUP`: CloudWatch log group name (default: `api-behavior-tracker`)
 - `CLOUDWATCH_LOG_STREAM`: CloudWatch log stream name (default: `api-requests`)
+- `ALERT_CHECK_SECONDS`: Seconds between alert checks (default: `60`; `0` turns the background checker off)
+- `ALERT_WEBHOOK_TIMEOUT`: Seconds to wait for an alert webhook (default: `5`)
+- `LOG_WRITE_ATTEMPTS`: Insert attempts for a log batch before it is counted as dropped (default: `3`)
 
 ### Kubernetes ConfigMap
 
