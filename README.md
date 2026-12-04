@@ -65,7 +65,21 @@ For Flask apps, `clients/flask_middleware.py` does this automatically (`track_ap
 
 **Existing database?** Run `migrations/001_projects_and_ingest.sql` once (adds `projects` and `api_requests.project_id`).
 
-**Not done yet:** analytics endpoints and the dashboard still aggregate *all* rows; per-project filtering and dashboard login come next.
+### Per-project analytics
+
+Every analytics endpoint and `GET /api/requests` accept an optional `project` query parameter:
+
+| `project=` | Rows included |
+|---|---|
+| *(omitted)* or `all` | All traffic |
+| `self` | The tracker's own traffic |
+| `<id>` | That project's events (`404` if no such project, `400` if not an id) |
+
+```bash
+curl "http://localhost:5000/api/analytics/summary?hours=24&project=1" -H "X-API-Key: $ANALYTICS_API_KEY"
+```
+
+`GET /api/projects` (with the analytics key) lists projects as `id`, `name`, `key_prefix`, `is_active` and `created_at`; keys and hashes are never returned. The dashboard's **Project** picker uses it.
 
 ## Architecture
 
