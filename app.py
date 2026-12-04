@@ -560,6 +560,44 @@ def ingest():
 
 
 # Analytics Endpoints
+def _scope(time_threshold):
+    """Filters for the time window plus the optional ?project= scope.
+
+    project omitted or 'all' -> all traffic; 'self' -> the tracker's own traffic;
+    a project id -> that project's events.
+    Returns (filters, None) or (None, error response).
+    """
+    filters = [APIRequest.timestamp >= time_threshold]
+    raw = (request.args.get('project') or '').strip().lower()
+    if raw in ('', 'all'):
+        return filters, None
+    if raw == 'self':
+        return filters + [APIRequest.project_id.is_(None)], None
+    if not (raw.isascii() and raw.isdigit()) or len(raw) > 18:
+        return None, (jsonify({'error': "'project' must be a project id, 'self' or 'all'"}), 400)
+    project_id = int(raw)
+    if db.session.get(Project, project_id) is None:
+        return None, (jsonify({'error': 'project not found'}), 404)
+    return filters + [APIRequest.project_id == project_id], None
+
+
+@app.route('/api/projects', methods=['GET'])
+@require_api_key
+def list_projects():
+    """List projects for scoping analytics (never returns keys or hashes)."""
+    projects = Project.query.order_by(Project.id).all()
+    return jsonify({'projects': [
+        {
+            'id': p.id,
+            'name': p.name,
+            'key_prefix': p.key_prefix,
+            'is_active': p.is_active,
+            'created_at': _aware_utc(p.created_at).isoformat(),
+        }
+        for p in projects
+    ]}), 200
+
+
 def _parse_hours(default=24, max_hours=720):
     """Parse and clamp hours query param (max 30 days)."""
     hours = request.args.get('hours', default, type=int)
@@ -576,13 +614,16 @@ def get_most_used_endpoints():
     
     # Calculate time threshold
     time_threshold = datetime.now(timezone.utc) - timedelta(hours=hours)
+    scope, err = _scope(time_threshold)
+    if err:
+        return err
     
     results = db.session.query(
         APIRequest.endpoint,
         APIRequest.method,
         func.count(APIRequest.id).label('count')
     ).filter(
-        APIRequest.timestamp >= time_threshold
+        *scope
     ).group_by(
         APIRequest.endpoint,
         APIRequest.method
@@ -610,6 +651,9 @@ def get_error_rates():
     hours = _parse_hours()
     
     time_threshold = datetime.now(timezone.utc) - timedelta(hours=hours)
+    scope, err = _scope(time_threshold)
+    if err:
+        return err
     
     # Get total requests and error requests per endpoint
     total_requests = db.session.query(
@@ -617,7 +661,7 @@ def get_error_rates():
         APIRequest.method,
         func.count(APIRequest.id).label('total')
     ).filter(
-        APIRequest.timestamp >= time_threshold
+        *scope
     ).group_by(
         APIRequest.endpoint,
         APIRequest.method
@@ -628,7 +672,7 @@ def get_error_rates():
         APIRequest.method,
         func.count(APIRequest.id).label('errors')
     ).filter(
-        APIRequest.timestamp >= time_threshold,
+        *scope,
         APIRequest.status_code >= 400
     ).group_by(
         APIRequest.endpoint,
@@ -704,7 +748,9 @@ def get_average_response_times():
     hours = _parse_hours()
     
     time_threshold = datetime.now(timezone.utc) - timedelta(hours=hours)
-    time_filter = APIRequest.timestamp >= time_threshold
+    scope, err = _scope(time_threshold)
+    if err:
+        return err
     
     if _is_postgres():
         results = db.session.query(
@@ -717,7 +763,7 @@ def get_average_response_times():
             _pg_percentile(0.5).label('p50_latency'),
             _pg_percentile(0.95).label('p95_latency'),
         ).filter(
-            time_filter
+            *scope
         ).group_by(
             APIRequest.endpoint,
             APIRequest.method
@@ -747,7 +793,7 @@ def get_average_response_times():
             func.max(APIRequest.latency_ms).label('max_latency'),
             func.count(APIRequest.id).label('request_count')
         ).filter(
-            time_filter
+            *scope
         ).group_by(
             APIRequest.endpoint,
             APIRequest.method
@@ -756,7 +802,7 @@ def get_average_response_times():
         ).all()
         latencies = db.session.query(
             APIRequest.endpoint, APIRequest.method, APIRequest.latency_ms
-        ).filter(time_filter).all()
+        ).filter(*scope).all()
         by_key = {}
         for endpoint, method, latency in latencies:
             by_key.setdefault((endpoint, method), []).append(latency)
@@ -787,26 +833,29 @@ def get_summary():
     hours = _parse_hours()
     
     time_threshold = datetime.now(timezone.utc) - timedelta(hours=hours)
+    scope, err = _scope(time_threshold)
+    if err:
+        return err
     
     # Total requests
     total_requests = db.session.query(func.count(APIRequest.id)).filter(
-        APIRequest.timestamp >= time_threshold
+        *scope
     ).scalar()
     
     # Error count
     error_count = db.session.query(func.count(APIRequest.id)).filter(
-        APIRequest.timestamp >= time_threshold,
+        *scope,
         APIRequest.status_code >= 400
     ).scalar()
     
     # Average latency
     avg_latency = db.session.query(func.avg(APIRequest.latency_ms)).filter(
-        APIRequest.timestamp >= time_threshold
+        *scope
     ).scalar()
     
     # Unique endpoints
     unique_endpoints = db.session.query(func.count(func.distinct(APIRequest.endpoint))).filter(
-        APIRequest.timestamp >= time_threshold
+        *scope
     ).scalar()
     
     # Overall p95 (Postgres percentile_cont; Python fallback on SQLite)
@@ -814,12 +863,12 @@ def get_summary():
         p95_latency = db.session.query(
             _pg_percentile(0.95)
         ).filter(
-            APIRequest.timestamp >= time_threshold
+            *scope
         ).scalar()
         p95_latency = _round2(p95_latency)
     else:
         lats = [row[0] for row in db.session.query(APIRequest.latency_ms).filter(
-            APIRequest.timestamp >= time_threshold
+            *scope
         ).all()]
         p95_latency = _python_percentile(lats, 0.95)
     
@@ -871,6 +920,9 @@ def get_timeseries():
     hours = _parse_hours()
     now = datetime.now(timezone.utc)
     time_threshold = now - timedelta(hours=hours)
+    scope, err = _scope(time_threshold)
+    if err:
+        return err
 
     if _is_postgres():
         bucket_col = _pg_bucket_column(hours)
@@ -882,7 +934,7 @@ def get_timeseries():
                 0
             ).label('errors')
         ).filter(
-            APIRequest.timestamp >= time_threshold
+            *scope
         ).group_by(
             bucket_col
         ).all()
@@ -893,7 +945,7 @@ def get_timeseries():
     else:
         # SQLite has no date_trunc — group in Python
         raw = db.session.query(APIRequest.timestamp, APIRequest.status_code).filter(
-            APIRequest.timestamp >= time_threshold
+            *scope
         ).all()
         counts = {}
         for ts, status in raw:
@@ -931,9 +983,12 @@ def get_recent_requests():
     hours = _parse_hours(default=1)
     
     time_threshold = datetime.now(timezone.utc) - timedelta(hours=hours)
+    scope, err = _scope(time_threshold)
+    if err:
+        return err
     
     requests = APIRequest.query.filter(
-        APIRequest.timestamp >= time_threshold
+        *scope
     ).order_by(
         desc(APIRequest.timestamp)
     ).limit(limit).all()
