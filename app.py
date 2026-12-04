@@ -20,7 +20,7 @@ from functools import wraps
 from flask import Flask, request, jsonify, render_template, send_from_directory
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import func, desc, case, text
+from sqlalchemy import func, desc, case
 import boto3
 from botocore.exceptions import ClientError
 
@@ -39,6 +39,11 @@ SKIP_LOG_PATHS = [
     '/api/projects',
 ]
 
+# Files browsers and crawlers request on their own. Logging them would add a 404
+# "error" to the tracker's stats for every page view.
+BROWSER_NOISE_PATHS = ('/favicon.ico', '/robots.txt', '/sitemap.xml')
+BROWSER_NOISE_PREFIXES = ('/apple-touch-icon', '/.well-known/')
+
 # Ingestion limits / admin auth
 INGEST_MAX_EVENTS = int(os.getenv('INGEST_MAX_EVENTS', '500'))
 INGEST_MAX_FUTURE_SECONDS = 300
@@ -48,6 +53,8 @@ ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '')
 LOG_QUEUE_MAX = int(os.getenv('LOG_QUEUE_MAX', '10000'))
 LOG_BATCH_SIZE = int(os.getenv('LOG_BATCH_SIZE', '100'))
 LOG_FLUSH_SECONDS = float(os.getenv('LOG_FLUSH_SECONDS', '2'))
+# A batch whose insert fails is retried on later flushes, then counted as dropped
+LOG_WRITE_ATTEMPTS = max(1, int(os.getenv('LOG_WRITE_ATTEMPTS', '3')))
 
 # Database configuration
 app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
@@ -169,6 +176,7 @@ _db_initialized = False
 # One queue + worker per process (Gunicorn workers each have their own)
 _log_queue = queue.Queue(maxsize=LOG_QUEUE_MAX)
 _pending = []
+_retry_batches = []  # [(failed_attempts, records)], guarded by _pending_lock
 _pending_lock = threading.Lock()
 _counts_lock = threading.Lock()
 _worker_lock = threading.Lock()
@@ -199,7 +207,9 @@ def require_api_key(view):
 
 
 def _should_skip_logging(path):
-    """True if this path is in SKIP_LOG_PATHS (exact or prefix)."""
+    """True if this path is in SKIP_LOG_PATHS (exact or prefix) or is browser noise."""
+    if path in BROWSER_NOISE_PATHS or path.startswith(BROWSER_NOISE_PREFIXES):
+        return True
     for skipped in SKIP_LOG_PATHS:
         if path == skipped or path.startswith(skipped + '/'):
             return True
@@ -238,23 +248,51 @@ def _write_batch(records):
                 logger.warning("Failed to log to CloudWatch: %s", e)
 
 
+def _write_or_retry(records, failed_attempts=0):
+    """Insert a batch; on failure keep it for a later retry, or count it as dropped
+    once it has failed LOG_WRITE_ATTEMPTS times. Returns True if written."""
+    global _dropped_count
+    with _write_lock:
+        try:
+            _write_batch(records)
+            return True
+        except Exception:
+            logger.exception("Log batch insert failed (%d records)", len(records))
+            try:
+                with app.app_context():
+                    db.session.rollback()
+            except Exception:
+                pass
+    failed_attempts += 1
+    if failed_attempts >= LOG_WRITE_ATTEMPTS:
+        with _counts_lock:
+            _dropped_count += len(records)
+        logger.error("Giving up on %d log records after %d attempts",
+                     len(records), failed_attempts)
+    else:
+        with _pending_lock:
+            _retry_batches.append((failed_attempts, records))
+    return False
+
+
+def _retry_failed_batches():
+    """Try every batch that failed earlier once more."""
+    with _pending_lock:
+        batches = list(_retry_batches)
+        _retry_batches.clear()
+    for failed_attempts, records in batches:
+        _write_or_retry(records, failed_attempts)
+
+
 def flush_logs():
     """Write everything currently queued/pending immediately (tests + shutdown)."""
+    _retry_failed_batches()
     with _pending_lock:
         records = list(_pending)
         _pending.clear()
     records.extend(_drain_queue())
-    if not records:
-        return
-    with _write_lock:
-        try:
-            _write_batch(records)
-        except Exception:
-            logger.exception("Log flush/insert failed")
-            try:
-                db.session.rollback()
-            except Exception:
-                pass
+    if records:
+        _write_or_retry(records)
 
 
 def _log_worker():
@@ -273,13 +311,13 @@ def _log_worker():
             to_write = list(_pending) if ready else []
             if ready:
                 _pending.clear()
+        if due:
+            _retry_failed_batches()
         if to_write:
-            with _write_lock:
-                try:
-                    _write_batch(to_write)
-                except Exception:
-                    logger.exception("Log batch insert failed")
-                    time.sleep(0.5)
+            if not _write_or_retry(to_write):
+                time.sleep(0.5)
+            last_flush = time.time()
+        elif due:
             last_flush = time.time()
     flush_logs()
 
@@ -328,6 +366,7 @@ def reset_logging_state():
     global _dropped_count, _total_written_count
     with _pending_lock:
         _pending.clear()
+        _retry_batches.clear()
     _drain_queue()
     with _counts_lock:
         _dropped_count = 0
@@ -346,7 +385,6 @@ def _fit(column, value):
 def log_request():
     """Log every incoming request"""
     global _db_initialized
-    request.start_time = time.perf_counter()
     # Lazy DB init on first request (K8s-friendly: app can start before Postgres is ready)
     if not _db_initialized:
         try:
@@ -355,6 +393,8 @@ def log_request():
             logger.info("Database tables initialized")
         except Exception as e:
             logger.debug("Database not ready yet: %s", e)
+    # Start the clock after setup so table creation isn't billed to this request
+    request.start_time = time.perf_counter()
 
 
 @app.after_request
@@ -419,7 +459,7 @@ def health_check():
 def logger_status():
     """Queue depth and drop/write counters (not itself logged)."""
     with _pending_lock:
-        pending = len(_pending)
+        pending = len(_pending) + sum(len(r) for _, r in _retry_batches)
     with _counts_lock:
         dropped = _dropped_count
         written = _total_written_count
@@ -598,6 +638,16 @@ def list_projects():
     ]}), 200
 
 
+def _count_where(condition):
+    """COUNT of rows matching condition, as a SUM(CASE ...) usable next to COUNT(*)."""
+    return func.coalesce(func.sum(case((condition, 1), else_=0)), 0)
+
+
+def _percent(part, whole):
+    """part / whole as a percentage rounded to 2 decimals (0.0 when whole is 0)."""
+    return round(int(part or 0) * 100.0 / whole, 2) if whole else 0.0
+
+
 def _parse_hours(default=24, max_hours=720):
     """Parse and clamp hours query param (max 30 days)."""
     hours = request.args.get('hours', default, type=int)
@@ -655,61 +705,36 @@ def get_error_rates():
     if err:
         return err
     
-    # Get total requests and error requests per endpoint
-    total_requests = db.session.query(
+    results = db.session.query(
         APIRequest.endpoint,
         APIRequest.method,
-        func.count(APIRequest.id).label('total')
+        func.count(APIRequest.id).label('total'),
+        _count_where(APIRequest.status_code >= 400).label('errors'),
+        _count_where(APIRequest.status_code >= 500).label('server_errors'),
     ).filter(
         *scope
     ).group_by(
         APIRequest.endpoint,
         APIRequest.method
-    ).subquery()
-    
-    error_requests = db.session.query(
-        APIRequest.endpoint,
-        APIRequest.method,
-        func.count(APIRequest.id).label('errors')
-    ).filter(
-        *scope,
-        APIRequest.status_code >= 400
-    ).group_by(
-        APIRequest.endpoint,
-        APIRequest.method
-    ).subquery()
-    
-    # Join and calculate error rates
-    results = db.session.query(
-        total_requests.c.endpoint,
-        total_requests.c.method,
-        total_requests.c.total,
-        func.coalesce(error_requests.c.errors, 0).label('errors'),
-        func.round(
-            func.coalesce(error_requests.c.errors, 0) * 100.0 / total_requests.c.total,
-            2
-        ).label('error_rate_percent')
-    ).outerjoin(
-        error_requests,
-        (total_requests.c.endpoint == error_requests.c.endpoint) &
-        (total_requests.c.method == error_requests.c.method)
-    ).order_by(
-        desc('error_rate_percent')
     ).all()
-    
-    return jsonify({
-        'timeframe_hours': hours,
-        'results': [
-            {
-                'endpoint': r.endpoint,
-                'method': r.method,
-                'total_requests': r.total,
-                'error_count': r.errors,
-                'error_rate_percent': float(r.error_rate_percent)
-            }
-            for r in results
-        ]
-    }), 200
+
+    rows = [
+        {
+            'endpoint': r.endpoint,
+            'method': r.method,
+            'total_requests': int(r.total),
+            'error_count': int(r.errors),
+            'client_error_count': int(r.errors) - int(r.server_errors),
+            'server_error_count': int(r.server_errors),
+            'error_rate_percent': _percent(r.errors, r.total),
+            'server_error_rate_percent': _percent(r.server_errors, r.total),
+        }
+        for r in results
+    ]
+    # Worst first; ties broken by volume, then name, so the order is stable
+    rows.sort(key=lambda r: (-r['error_rate_percent'], -r['error_count'],
+                             -r['total_requests'], r['endpoint'], r['method']))
+    return jsonify({'timeframe_hours': hours, 'results': rows}), 200
 
 
 def _round2(value):
@@ -837,26 +862,18 @@ def get_summary():
     if err:
         return err
     
-    # Total requests
-    total_requests = db.session.query(func.count(APIRequest.id)).filter(
-        *scope
-    ).scalar()
-    
-    # Error count
-    error_count = db.session.query(func.count(APIRequest.id)).filter(
-        *scope,
-        APIRequest.status_code >= 400
-    ).scalar()
-    
-    # Average latency
-    avg_latency = db.session.query(func.avg(APIRequest.latency_ms)).filter(
-        *scope
-    ).scalar()
-    
-    # Unique endpoints
-    unique_endpoints = db.session.query(func.count(func.distinct(APIRequest.endpoint))).filter(
-        *scope
-    ).scalar()
+    totals = db.session.query(
+        func.count(APIRequest.id),
+        _count_where(APIRequest.status_code >= 400),
+        _count_where(APIRequest.status_code >= 500),
+        func.avg(APIRequest.latency_ms),
+        func.count(func.distinct(APIRequest.endpoint)),
+    ).filter(*scope).one()
+    total_requests = int(totals[0] or 0)
+    error_count = int(totals[1] or 0)
+    server_error_count = int(totals[2] or 0)
+    avg_latency = totals[3]
+    unique_endpoints = int(totals[4] or 0)
     
     # Overall p95 (Postgres percentile_cont; Python fallback on SQLite)
     if _is_postgres():
@@ -875,11 +892,14 @@ def get_summary():
     return jsonify({
         'timeframe_hours': hours,
         'summary': {
-            'total_requests': total_requests or 0,
-            'error_count': error_count or 0,
-            'error_rate_percent': round((error_count or 0) * 100.0 / (total_requests or 1), 2),
-            'avg_latency_ms': round(float(avg_latency or 0), 2),
-            'unique_endpoints': unique_endpoints or 0,
+            'total_requests': total_requests,
+            'error_count': error_count,
+            'error_rate_percent': _percent(error_count, total_requests),
+            'client_error_count': error_count - server_error_count,
+            'server_error_count': server_error_count,
+            'server_error_rate_percent': _percent(server_error_count, total_requests),
+            'avg_latency_ms': _round2(avg_latency),
+            'unique_endpoints': unique_endpoints,
             'p95_latency': p95_latency
         }
     }), 200
@@ -903,14 +923,15 @@ def _align_bucket(dt, hours):
 
 
 def _pg_bucket_column(hours):
-    """PostgreSQL bucket: date_trunc hour, or minute truncated down to 5 minutes."""
-    ts = APIRequest.timestamp
-    if hours > 24:
-        return func.date_trunc('hour', ts)
-    # date_trunc('minute') then subtract leftover minutes (0–4)
-    return func.date_trunc('minute', ts) - (
-        func.extract('minute', ts) % 5
-    ) * text("interval '1 minute'")
+    """PostgreSQL bucket start: the timestamp floored to 1 hour or 5 minutes.
+
+    Computed on epoch seconds so it is the same in every session timezone.
+    (date_trunc follows the session TimeZone, which in half-hour zones such as
+    Asia/Kolkata would start hours at :30 UTC and file events under the wrong hour.)
+    """
+    step = 3600 if hours > 24 else 300
+    epoch = func.extract('epoch', APIRequest.timestamp)
+    return func.to_timestamp(func.floor(epoch / step) * step)
 
 
 @app.route('/api/analytics/timeseries', methods=['GET'])
@@ -929,31 +950,35 @@ def get_timeseries():
         grouped = db.session.query(
             bucket_col.label('bucket'),
             func.count(APIRequest.id).label('total'),
-            func.coalesce(
-                func.sum(case((APIRequest.status_code >= 400, 1), else_=0)),
-                0
-            ).label('errors')
+            _count_where(APIRequest.status_code >= 400).label('errors'),
+            _count_where(APIRequest.status_code >= 500).label('server_errors'),
         ).filter(
             *scope
         ).group_by(
             bucket_col
         ).all()
         counts = {
-            _align_bucket(row.bucket, hours): {'total': int(row.total), 'errors': int(row.errors)}
+            _align_bucket(row.bucket, hours): {
+                'total': int(row.total),
+                'errors': int(row.errors),
+                'server_errors': int(row.server_errors),
+            }
             for row in grouped if row.bucket is not None
         }
     else:
-        # SQLite has no date_trunc — group in Python
+        # SQLite has no to_timestamp: group in Python
         raw = db.session.query(APIRequest.timestamp, APIRequest.status_code).filter(
             *scope
         ).all()
         counts = {}
         for ts, status in raw:
             key = _align_bucket(ts, hours)
-            slot = counts.setdefault(key, {'total': 0, 'errors': 0})
+            slot = counts.setdefault(key, {'total': 0, 'errors': 0, 'server_errors': 0})
             slot['total'] += 1
             if status >= 400:
                 slot['errors'] += 1
+            if status >= 500:
+                slot['server_errors'] += 1
 
     if not counts:
         return jsonify({'timeframe_hours': hours, 'results': []}), 200
@@ -963,11 +988,12 @@ def get_timeseries():
     end = _align_bucket(now, hours)
     results = []
     while t <= end:
-        slot = counts.get(t, {'total': 0, 'errors': 0})
+        slot = counts.get(t, {'total': 0, 'errors': 0, 'server_errors': 0})
         results.append({
             'bucket': t.isoformat(),
             'total': slot['total'],
             'errors': slot['errors'],
+            'server_errors': slot['server_errors'],
         })
         t += step
 

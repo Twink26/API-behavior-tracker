@@ -63,6 +63,7 @@
     .tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:16px;margin-bottom:20px}
     .tile{border-radius:24px;padding:18px 20px;box-shadow:var(--clay);display:grid;gap:2px;align-content:start}
     .tile small{font-weight:700;font-size:14px;opacity:.8}
+    .tile .sub{font-size:13px;font-weight:700;opacity:.75;font-variant-numeric:tabular-nums}
     .tile b{font:600 clamp(26px,2.5vw,34px)/1.15 var(--head);white-space:nowrap;font-variant-numeric:tabular-nums}
     .tile:nth-child(1){background:var(--peach);color:var(--peach-ink)}
     .tile:nth-child(2){background:color-mix(in srgb,var(--coral) 26%,var(--card))}
@@ -86,6 +87,7 @@
     th{color:var(--mute);font-weight:700;font-size:13.5px}
     td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
     td.ep{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13px;white-space:normal;overflow-wrap:anywhere;min-width:110px}
+    .n5xx{display:block;font-size:12px;font-weight:700;opacity:.7}
     .m{display:inline-block;min-width:54px;text-align:center;padding:2px 8px;border-radius:99px;background:var(--soft);font-weight:800;font-size:12px;color:var(--mute)}
     tr.hot td{background:color-mix(in srgb,var(--coral) 14%,transparent)}
     tr.hot td:first-child{border-radius:12px 0 0 12px}tr.hot td:last-child{border-radius:0 12px 12px 0}
@@ -182,7 +184,7 @@
 
       <div class="tiles">
         <div class="tile"><small>Total requests</small><b id="totalRequests">—</b></div>
-        <div class="tile"><small>Error rate</small><b id="errorRate">—</b></div>
+        <div class="tile"><small>Error rate</small><b id="errorRate">—</b><span class="sub" id="serverErrorRate" title="Server errors (5xx) only. 4xx means the caller sent a bad request.">&nbsp;</span></div>
         <div class="tile"><small>Avg latency</small><b id="avgLatency">—</b></div>
         <div class="tile"><small>p95 latency</small><b id="p95Latency">—</b></div>
         <div class="tile"><small>Unique endpoints</small><b id="uniqueEndpoints">—</b></div>
@@ -473,11 +475,12 @@
         const key = Math.floor(localMinutes(t) / binMin);
         let last = bins[bins.length - 1];
         if (!last || last.key !== key) {
-          last = { key: key, start: t, total: 0, errors: 0 };
+          last = { key: key, start: t, total: 0, errors: 0, serverErrors: 0 };
           bins.push(last);
         }
         last.total += r.total;
         last.errors += r.errors;
+        last.serverErrors += r.server_errors || 0;
       });
       bins.forEach(function (b, i) {
         b.end = i + 1 < bins.length ? bins[i + 1].start : new Date(b.start.getTime() + binMin * 60000);
@@ -573,7 +576,9 @@
                 },
                 footer: function (items) {
                   const b = bins[items[0].dataIndex];
-                  return b.total ? (b.errors * 100 / b.total).toFixed(1) + '% error rate' : '';
+                  if (!b.total) return '';
+                  const rate = (b.errors * 100 / b.total).toFixed(1) + '% error rate';
+                  return b.errors ? [rate, b.serverErrors.toLocaleString() + ' of them server (5xx)'] : rate;
                 }
               }
             })
@@ -623,6 +628,7 @@
         const s = data.summary || {};
         setText('totalRequests', (s.total_requests || 0).toLocaleString());
         setText('errorRate', (s.error_rate_percent != null ? s.error_rate_percent : 0) + '%');
+        setText('serverErrorRate', (s.server_error_rate_percent || 0) + '% server (5xx)');
         setText('avgLatency', fmtMs(s.avg_latency_ms));
         setText('p95Latency', fmtMs(s.p95_latency));
         setText('uniqueEndpoints', (s.unique_endpoints || 0).toLocaleString());
@@ -630,6 +636,7 @@
         ['totalRequests', 'errorRate', 'avgLatency', 'p95Latency', 'uniqueEndpoints'].forEach(function (id) {
           setText(id, 'Error');
         });
+        setText('serverErrorRate', '');
       }
 
       // 1b) Requests over time — bucket, total, errors
@@ -696,6 +703,12 @@
           const errors = document.createElement('td');
           errors.className = 'n hide-sm';
           errors.textContent = Number(r.error_count).toLocaleString();
+          if (r.server_error_count) {
+            const s5 = document.createElement('span');
+            s5.className = 'n5xx';
+            s5.textContent = Number(r.server_error_count).toLocaleString() + ' 5xx';
+            errors.append(s5);
+          }
 
           const rateCell = document.createElement('td');
           rateCell.className = 'n';

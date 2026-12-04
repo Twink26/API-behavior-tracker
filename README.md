@@ -40,7 +40,23 @@ A **daemon worker thread** (started lazily on the first logged request, one per 
 
 **Trade-off:** if the process crashes hard (OOM, `kill -9`), up to a few seconds of logs still in the queue can be lost. That is accepted for now in exchange for not blocking every request on a database write.
 
-`GET /api/analytics/logger-status` reports `queue_size`, `dropped_count`, and `total_written_count`.
+If a batch insert fails (for example, the database is briefly unreachable), the batch is kept and retried on later flushes. After `LOG_WRITE_ATTEMPTS` failures (default 3), it is counted in `dropped_count`, so lost records are never silent.
+
+`GET /api/analytics/logger-status` reports `queue_size` (including batches waiting for a retry), `dropped_count`, and `total_written_count`.
+
+Requests that browsers and crawlers make on their own (`/favicon.ico`, `/robots.txt`, `/sitemap.xml`, `/apple-touch-icon*`, `/.well-known/*`) are not logged. Otherwise every page view would add a 404 to the error rate. Latency is measured from after the one-time table setup, so the first request is not inflated.
+
+### What counts as an error
+
+`error_count` and `error_rate_percent` include every status of 400 or higher. Summary, error-rates and timeseries also split that number:
+
+| Field | Meaning |
+|---|---|
+| `client_error_count` | 4xx: the caller sent a bad request (bad key, unknown route, invalid input) |
+| `server_error_count` / `server_error_rate_percent` | 5xx: your API failed. Watch this one for outages. |
+| `server_errors` (timeseries buckets) | 5xx count in that bucket |
+
+Timeseries buckets are computed in UTC on epoch seconds, so they are correct whatever timezone the Postgres session uses.
 
 ## Tracking other apps (ingestion)
 
