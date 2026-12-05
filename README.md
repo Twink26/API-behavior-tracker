@@ -11,6 +11,9 @@ A production-inspired monitoring system that tracks and analyzes backend API usa
   - Error rates by endpoint
   - Average response times
   - Overall summary statistics
+- **Alerts**: Threshold rules on error rate, latency or missing traffic, with Slack/Discord webhooks
+- **Uptime checks**: The tracker requests your health URLs itself, so a fully down API is noticed
+- **Projects**: Track other apps, each with its own key that you can rotate, deactivate or delete
 - **CloudWatch Integration**: Optional AWS CloudWatch logging for centralized log management
 - **Kubernetes Ready**: Complete K8s manifests for deployment
 - **Docker Containerized**: Production-ready Docker configuration
@@ -95,7 +98,27 @@ Every analytics endpoint and `GET /api/requests` accept an optional `project` qu
 curl "http://localhost:5000/api/analytics/summary?hours=24&project=1" -H "X-API-Key: $ANALYTICS_API_KEY"
 ```
 
-`GET /api/projects` (with the analytics key) lists projects as `id`, `name`, `key_prefix`, `is_active` and `created_at`; keys and hashes are never returned. The dashboard's **Project** picker uses it.
+`GET /api/projects` (with the analytics key) lists projects as `id`, `name`, `key_prefix`, `is_active`, `created_at` and `last_event_at` (when the project last sent an event, `null` if never); keys and hashes are never returned. The dashboard's **Project** picker uses it.
+
+### Managing projects
+
+All of these need the admin token.
+
+| Endpoint | What it does |
+|---|---|
+| `PATCH /api/projects/<id>` | Body `{"name": "..."}` and/or `{"is_active": false}`. A deactivated project keeps its data, but its key gets **403** "project is deactivated" on ingest. `{"is_active": true}` turns it back on with the same key. |
+| `POST /api/projects/<id>/rotate-key` | Issues a new key (shown once) and the **old key stops working immediately** (401). Data and project id stay the same. Update the app's key right after rotating; events it sends with the old key in between are lost. |
+| `DELETE /api/projects/<id>` | Deletes the project, **all its events** and the alert rules scoped to it. Cannot be undone; deactivate instead if you may want the data. The response says how many events and rules were removed. |
+
+```bash
+# A key leaked: issue a new one
+curl -X POST http://localhost:5000/api/projects/1/rotate-key -H "Authorization: Bearer $ADMIN_TOKEN"
+# Stop accepting events from a project, keep its history
+curl -X PATCH http://localhost:5000/api/projects/1 -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" -d '{"is_active": false}'
+```
+
+Events already queued when a project is deleted are dropped (and counted in `dropped_count`) instead of failing the insert for everyone else's events.
 
 ## Alerts
 
@@ -107,6 +130,12 @@ An alert rule watches one metric over a recent window and notifies you when it g
 | `error_rate` | % | All responses of 400 or higher |
 | `p95_latency` | ms | 95th-percentile response time |
 | `avg_latency` | ms | Average response time |
+| `no_traffic` | requests | Number of requests. This one fires when the count is **below** the threshold. |
+
+**Catching an API that is down.** The rate and latency rules need traffic to judge, so when an API dies completely and stops sending events, they stay quiet. Use two things for that:
+
+- a `no_traffic` rule: `"metric": "no_traffic", "threshold": 1, "window_minutes": 10` fires when a project sends no requests for 10 minutes (the API is down, or its tracking client stopped). `threshold` is a whole number of at least 1 and `min_requests` is ignored. While the project is deactivated the rule waits instead of firing. Pick a window longer than the quietest normal gap in your traffic, or it fires at night.
+- an [uptime check](#uptime-checks), where the tracker requests your health URL itself.
 
 Create a rule (admin token). This one posts to a Slack incoming webhook when more than 5% of checkout requests fail over 5 minutes:
 
@@ -149,9 +178,64 @@ Delivery is attempted once, with a timeout of `ALERT_WEBHOOK_TIMEOUT`. The resul
 | `DELETE /api/alerts/<id>` | admin | Delete a rule and its events |
 | `POST /api/alerts/check` | admin | Check every rule now, for testing a rule or running checks from cron |
 
+Responses include `direction` (`above` or `below`), and the webhook's `alert` object does too.
+
 **How checks run.** Each app process runs a background checker every `ALERT_CHECK_SECONDS` (default 60). With several Gunicorn workers, each one checks. A state change is recorded with `UPDATE ... WHERE state = <old state>`, so only one process wins it and sends the webhook. To run checks only from cron, set `ALERT_CHECK_SECONDS=0` and call `POST /api/alerts/check`.
 
 The dashboard's **Alerts** card lists every rule and the recent activity. When anything is firing, a badge appears under the greeting.
+
+## Uptime checks
+
+The tracker requests a URL of yours (for example `https://shop.example.com/health`) on a schedule. Unlike alert rules, this works when your API is completely down and sending nothing. A check goes **down** after `failures_before_alert` failures in a row and **up** again on the first success. It posts to the webhook on both, once each.
+
+```bash
+curl -X POST http://localhost:5000/api/uptime \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "Shop API", "url": "https://shop.example.com/health",
+       "webhook_url": "https://hooks.slack.com/services/..."}'
+```
+
+| Field | Required | Notes |
+|---|---|---|
+| `name` | yes | Up to 100 chars |
+| `url` | yes | `http(s)` URL. Redirects are followed. |
+| `method` | no | `GET` (default) or `HEAD` |
+| `expected_status` | no | Exact status that counts as up. Default `null`: any 2xx or 3xx. |
+| `interval_seconds` | no | 30-3600, default 60 |
+| `timeout_seconds` | no | 1-30, default 10. No answer in time counts as a failure. |
+| `failures_before_alert` | no | 1-10, default 2, so one network blip does not page you |
+| `webhook_url` | no | Same as for alerts. Without one, events are still recorded and shown. |
+| `is_active` | no | `false` pauses the check |
+
+Pausing a check, or changing its `url`, `method` or `expected_status`, starts it over: state `unknown`, checked again on the next tick.
+
+**Webhook body.** `text`/`content` for Slack and Discord, plus an `uptime` object:
+
+```json
+{"text": "🔴 DOWN: Shop API (https://shop.example.com/health). HTTP 503 (2 failed checks in a row)",
+ "uptime": {"check_id": 1, "name": "Shop API", "url": "https://shop.example.com/health", "state": "down",
+            "status_code": 503, "error": "HTTP 503", "latency_ms": 41.2, "consecutive_failures": 2,
+            "down_seconds": null, "at": "2026-12-05T10:41:12+00:00"}}
+```
+
+The recovery message says how long it was down: `✅ UP: Shop API (https://shop.example.com/health) is back after 4 min. HTTP 200 in 38 ms`.
+
+| Endpoint | Auth | |
+|---|---|---|
+| `GET /api/uptime` | analytics key | Checks with `state` (`unknown`, `up`, `down`, `paused`), last status, latency and error, and `down_count` |
+| `GET /api/uptime/events?limit=20` | analytics key | Recent down/up events, newest first |
+| `POST /api/uptime` | admin | Create a check |
+| `PATCH /api/uptime/<id>` | admin | Change any field |
+| `DELETE /api/uptime/<id>` | admin | Delete a check and its events |
+| `POST /api/uptime/check` | admin | Request every active check now and return each result. Use it to try a new check, or to run checks from cron. |
+
+Returned URLs contain only scheme, host and path. A query string or `user:password` in the URL can hold a secret, so it is never sent back. Webhook URLs are shown as their host only.
+
+**How checks run.** The same background worker as alerts looks for due checks every 15 seconds and requests up to 8 at once. Before requesting, a process claims the check with `UPDATE ... WHERE last_checked_at <= <due time>`, so with several Gunicorn workers each check is still requested only once per interval. `ALERT_CHECK_SECONDS=0` turns these background checks off as well. Requests are sent with the user agent `api-behavior-tracker-uptime`, which you can filter out of your own logs.
+
+The tracker requests whatever URL an admin enters, including addresses on its own network. Only give the admin token to people you trust with that.
+
+The dashboard has an **Uptime** card, and the badge under the greeting counts down checks as well as firing alerts.
 
 ## Architecture
 
@@ -194,7 +278,7 @@ The dashboard's **Alerts** card lists every rule and the recent activity. When a
 
 Tables are created automatically on the first request. Every push to `main` redeploys.
 
-Both plans in `render.yaml` are **free**. A free web service sleeps after about 15 minutes without traffic, which pauses the alert checks and makes the first request after a sleep slow. A free database is deleted after 30 days. For real monitoring, change the plans to paid ones in `render.yaml` or in the Render dashboard.
+Both plans in `render.yaml` are **free**. A free web service sleeps after about 15 minutes without traffic, which pauses alert and uptime checks and makes the first request after a sleep slow. Events a client sends while the service is waking up can time out and be lost, which can trip a `no_traffic` rule. A free database is deleted after 30 days. For real monitoring, change the plans to paid ones in `render.yaml` or in the Render dashboard.
 
 ### Local Development with Docker Compose
 
@@ -377,7 +461,7 @@ CREATE INDEX idx_timestamp ON api_requests(timestamp);
 - `AWS_SECRET_ACCESS_KEY`: AWS secret key for CloudWatch
 - `CLOUDWATCH_LOG_GROUP`: CloudWatch log group name (default: `api-behavior-tracker`)
 - `CLOUDWATCH_LOG_STREAM`: CloudWatch log stream name (default: `api-requests`)
-- `ALERT_CHECK_SECONDS`: Seconds between alert checks (default: `60`; `0` turns the background checker off)
+- `ALERT_CHECK_SECONDS`: Seconds between alert checks (default: `60`; `0` turns the background checker off, for uptime checks too)
 - `ALERT_WEBHOOK_TIMEOUT`: Seconds to wait for an alert webhook (default: `5`)
 - `LOG_WRITE_ATTEMPTS`: Insert attempts for a log batch before it is counted as dropped (default: `3`)
 

@@ -292,3 +292,80 @@ def test_check_endpoint_and_delete(client):
     assert client.delete(f"/api/alerts/{rule['id']}", headers=ADMIN).status_code == 204
     assert client.delete(f"/api/alerts/{rule['id']}", headers=ADMIN).status_code == 404
     assert client.get('/api/alerts/events', headers=AUTH_HEADERS).get_json()['events'] == []
+
+
+# --- no_traffic: fires when requests stop arriving ------------------------------
+
+def quiet_rule(client, **body):
+    body.setdefault('name', 'Shop went quiet')
+    body.setdefault('metric', 'no_traffic')
+    body.setdefault('threshold', 1)
+    body.setdefault('window_minutes', 5)
+    return create(client, **body)
+
+
+def test_no_traffic_fires_when_requests_stop_and_resolves_when_they_return(client, hook):
+    rule = quiet_rule(client, threshold=3, webhook_url=hook.url)
+    assert rule['direction'] == 'below' and rule['unit'] == 'requests'
+    traffic(ok=5)
+    assert evaluate_alerts() == []                    # 5 >= 3: fine
+    clear_traffic()
+    traffic(ok=2)
+    [fired] = evaluate_alerts()                       # 2 < 3
+    assert (fired['state'], fired['value']) == ('firing', 2.0)
+    assert evaluate_alerts() == []                    # no repeat while still quiet
+    traffic(ok=1)
+    [resolved] = evaluate_alerts()                    # 3 is not fewer than 3
+    assert resolved['state'] == 'resolved'
+
+    down, up = hook.received
+    assert down['text'] == ('🔴 FIRING: Shop went quiet (All traffic). Only 2 requests in the last '
+                            '5 min, expected at least 3 requests. The API may be down or no '
+                            'longer reporting.')
+    assert down['alert']['direction'] == 'below'
+    assert up['text'] == '✅ RESOLVED: Shop went quiet (All traffic). Traffic is back: 3 requests in the last 5 min.'
+
+
+def test_no_traffic_fires_on_zero_requests_and_ignores_min_requests(client):
+    """Other metrics wait for min_requests; for this one, no traffic is the point."""
+    quiet_rule(client, min_requests=50)
+    [event] = evaluate_alerts()
+    assert (event['state'], event['value'], event['request_count']) == ('firing', 0.0, 0)
+
+
+def test_no_traffic_only_counts_the_window_and_the_scope(client):
+    with app.app_context():
+        shop = Project(name='shop', key_prefix='apt_shop', key_hash='h1')
+        blog = Project(name='blog', key_prefix='apt_blog', key_hash='h2')
+        db.session.add_all([shop, blog])
+        db.session.commit()
+        shop_id, blog_id = shop.id, blog.id
+    quiet_rule(client, project=str(shop_id))
+    traffic(ok=50, project_id=blog_id)               # other projects do not count
+    traffic(ok=50, project_id=shop_id, ago_min=30)   # nor old traffic
+    [event] = evaluate_alerts()
+    assert event['state'] == 'firing'
+
+
+def test_no_traffic_waits_while_the_project_is_deactivated(client):
+    """A deactivated project is quiet on purpose: no alert, state is kept."""
+    with app.app_context():
+        shop = Project(name='shop', key_prefix='apt_shop', key_hash='h1', is_active=False)
+        db.session.add(shop)
+        db.session.commit()
+        shop_id = shop.id
+    rule = quiet_rule(client, project=str(shop_id))
+    assert evaluate_alerts() == []
+    r = rule_state(client, rule['id'])
+    assert r['state'] == 'ok' and r['last_value'] is None
+
+
+@pytest.mark.parametrize('threshold', [0, 0.5, 2.5])
+def test_no_traffic_threshold_is_a_whole_number_of_at_least_one(client, threshold):
+    resp = client.post('/api/alerts', headers=ADMIN, json={
+        'name': 'x', 'metric': 'no_traffic', 'threshold': threshold})
+    assert resp.status_code == 400 and 'no_traffic' in resp.get_json()['error']
+
+
+def test_other_metrics_report_direction_above(client):
+    assert create(client)['direction'] == 'above'

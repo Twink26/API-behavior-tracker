@@ -18,6 +18,7 @@ import signal
 import threading
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from urllib.parse import urlparse
@@ -42,6 +43,7 @@ SKIP_LOG_PATHS = [
     '/api/ingest',
     '/api/projects',
     '/api/alerts',
+    '/api/uptime',
 ]
 
 # Files browsers and crawlers request on their own. Logging them would add a 404
@@ -245,6 +247,9 @@ def _write_batch(records):
     if not records:
         return
     with app.app_context():
+        records = _without_deleted_projects(records)
+        if not records:
+            return
         db.session.bulk_insert_mappings(APIRequest, records)
         db.session.commit()
     with _counts_lock:
@@ -258,6 +263,22 @@ def _write_batch(records):
                 )
             except Exception as e:
                 logger.warning("Failed to log to CloudWatch: %s", e)
+
+
+def _without_deleted_projects(records):
+    """Drop records whose project was deleted after they were queued. Their foreign key
+    would otherwise fail the insert of the whole batch, other projects' records included."""
+    global _dropped_count
+    ids = {r['project_id'] for r in records if r.get('project_id') is not None}
+    if not ids:
+        return records
+    existing = {row[0] for row in db.session.query(Project.id).filter(Project.id.in_(ids)).all()}
+    if existing == ids:
+        return records
+    kept = [r for r in records if r.get('project_id') is None or r['project_id'] in existing]
+    with _counts_lock:
+        _dropped_count += len(records) - len(kept)
+    return kept
 
 
 def _write_or_retry(records, failed_attempts=0):
@@ -508,7 +529,7 @@ def create_project():
     name = data.get('name')
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
         return jsonify({'error': "'name' must be a non-empty string up to 100 chars"}), 400
-    key = 'apt_' + secrets.token_urlsafe(32)
+    key = _new_project_key()
     project = Project(name=name.strip(), key_prefix=key[:8], key_hash=_hash_key(key))
     db.session.add(project)
     db.session.commit()
@@ -520,12 +541,116 @@ def create_project():
     }), 201
 
 
+def _new_project_key():
+    return 'apt_' + secrets.token_urlsafe(32)
+
+
 def _project_from_key():
-    """Look up the active project for the X-API-Key header, or None."""
+    """The project (active or not) for the X-API-Key header, or None."""
     key = request.headers.get('X-API-Key', '')
     if not key:
         return None
-    return Project.query.filter_by(key_hash=_hash_key(key), is_active=True).first()
+    return Project.query.filter_by(key_hash=_hash_key(key)).first()
+
+
+def _project_to_dict(project, last_event_at=None):
+    return {
+        'id': project.id,
+        'name': project.name,
+        'key_prefix': project.key_prefix,
+        'is_active': project.is_active,
+        'created_at': _aware_utc(project.created_at).isoformat(),
+        'last_event_at': _aware_utc(last_event_at).isoformat() if last_event_at else None,
+    }
+
+
+def _last_event_times(project_ids=None):
+    """{project_id: newest event timestamp} for the given projects (all when None)."""
+    query = db.session.query(APIRequest.project_id, func.max(APIRequest.timestamp)).filter(
+        APIRequest.project_id.isnot(None))
+    if project_ids is not None:
+        query = query.filter(APIRequest.project_id.in_(project_ids))
+    return dict(query.group_by(APIRequest.project_id).all())
+
+
+def _get_project_or_404(project_id):
+    project = db.session.get(Project, project_id)
+    if project is None:
+        return None, (jsonify({'error': 'project not found'}), 404)
+    return project, None
+
+
+@app.route('/api/projects/<int:project_id>', methods=['PATCH'])
+def update_project(project_id):
+    """Rename a project, or deactivate it (its key stops working) / reactivate it."""
+    if not _admin_ok():
+        return jsonify({'error': 'admin authorization required'}), 401
+    project, err = _get_project_or_404(project_id)
+    if err:
+        return err
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return jsonify({'error': "body must be a JSON object with 'name' and/or 'is_active'"}), 400
+    unknown = sorted(set(data) - {'name', 'is_active'})
+    if unknown:
+        return jsonify({'error': f"unknown field(s): {', '.join(unknown)}"}), 400
+    if 'name' in data:
+        name = data['name']
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+            return jsonify({'error': "'name' must be a non-empty string up to 100 chars"}), 400
+        project.name = name.strip()
+    if 'is_active' in data:
+        if not isinstance(data['is_active'], bool):
+            return jsonify({'error': "'is_active' must be true or false"}), 400
+        project.is_active = data['is_active']
+    db.session.commit()
+    last = _last_event_times([project.id]).get(project.id)
+    return jsonify(_project_to_dict(project, last)), 200
+
+
+@app.route('/api/projects/<int:project_id>/rotate-key', methods=['POST'])
+def rotate_project_key(project_id):
+    """Issue a new key for a project. The old key stops working at once."""
+    if not _admin_ok():
+        return jsonify({'error': 'admin authorization required'}), 401
+    project, err = _get_project_or_404(project_id)
+    if err:
+        return err
+    key = _new_project_key()
+    project.key_prefix = key[:8]
+    project.key_hash = _hash_key(key)
+    db.session.commit()
+    return jsonify({
+        'id': project.id,
+        'name': project.name,
+        'api_key': key,
+        'key_prefix': project.key_prefix,
+        'note': 'Store this key now; it cannot be shown again. The previous key no longer works.',
+    }), 200
+
+
+@app.route('/api/projects/<int:project_id>', methods=['DELETE'])
+def delete_project(project_id):
+    """Delete a project with all its events and the alert rules scoped to it."""
+    if not _admin_ok():
+        return jsonify({'error': 'admin authorization required'}), 401
+    project, err = _get_project_or_404(project_id)
+    if err:
+        return err
+    rule_ids = [r.id for r in AlertRule.query.filter_by(scope=str(project_id)).all()]
+    if rule_ids:
+        AlertEvent.query.filter(AlertEvent.rule_id.in_(rule_ids)).delete(synchronize_session=False)
+        AlertRule.query.filter(AlertRule.id.in_(rule_ids)).delete(synchronize_session=False)
+    deleted_events = APIRequest.query.filter_by(project_id=project_id).delete(
+        synchronize_session=False)
+    db.session.delete(project)
+    db.session.commit()
+    return jsonify({
+        'deleted': True,
+        'id': project_id,
+        'deleted_events': deleted_events,
+        'deleted_alert_rules': len(rule_ids),
+    }), 200
 
 
 def _validate_event(ev, project_id, now):
@@ -580,6 +705,8 @@ def ingest():
     project = _project_from_key()
     if project is None:
         return jsonify({'error': 'invalid or missing X-API-Key'}), 401
+    if not project.is_active:
+        return jsonify({'error': 'this project is deactivated; events are not accepted'}), 403
     data = request.get_json(silent=True)
     events = data.get('events') if isinstance(data, dict) else None
     if not isinstance(events, list) or not events:
@@ -658,16 +785,8 @@ def _scope(time_threshold):
 def list_projects():
     """List projects for scoping analytics (never returns keys or hashes)."""
     projects = Project.query.order_by(Project.id).all()
-    return jsonify({'projects': [
-        {
-            'id': p.id,
-            'name': p.name,
-            'key_prefix': p.key_prefix,
-            'is_active': p.is_active,
-            'created_at': _aware_utc(p.created_at).isoformat(),
-        }
-        for p in projects
-    ]}), 200
+    last = _last_event_times() if projects else {}
+    return jsonify({'projects': [_project_to_dict(p, last.get(p.id)) for p in projects]}), 200
 
 
 def _count_where(condition):
@@ -1070,7 +1189,24 @@ ALERT_METRICS = {
     'error_rate': ('Error rate', '%'),
     'p95_latency': ('p95 latency', 'ms'),
     'avg_latency': ('Avg latency', 'ms'),
+    # Fires when FEWER than threshold requests arrive: catches an API that is down
+    # or a client that stopped reporting (other metrics need traffic to fire)
+    'no_traffic': ('Requests', 'requests'),
 }
+# Metrics that fire when the value drops below the threshold instead of above it
+ALERT_BELOW_METRICS = {'no_traffic'}
+
+
+def _breaches(metric, value, threshold):
+    return value < threshold if metric in ALERT_BELOW_METRICS else value > threshold
+
+
+def _project_inactive(scope):
+    """True if scope is a project id whose project is deactivated (it is expected to be quiet)."""
+    if scope in ('all', 'self'):
+        return False
+    project = db.session.get(Project, int(scope))
+    return project is not None and not project.is_active
 
 
 class AlertRule(db.Model):
@@ -1121,6 +1257,9 @@ def _alert_measure(rule, now):
         func.avg(APIRequest.latency_ms),
     ).filter(*filters).one()
     total = int(total or 0)
+    if rule.metric == 'no_traffic':
+        # min_requests does not apply: few requests is exactly what this rule looks for
+        return (None if _project_inactive(rule.scope) else float(total)), total
     if total == 0 or total < rule.min_requests:
         return None, total
     if rule.metric == 'server_error_rate':
@@ -1145,17 +1284,35 @@ def _scope_name(scope):
 
 
 def _fmt_value(value, unit):
-    return f'{value:g}%' if unit == '%' else f'{value:g} ms'
+    if unit == '%':
+        return f'{value:g}%'
+    if unit == 'requests':
+        n = int(value)
+        return f"{n} request{'' if n == 1 else 's'}"
+    return f'{value:g} ms'
 
 
 def _alert_payload(rule, event):
     """JSON body for the webhook. 'text' makes it work as a Slack/Discord-style message."""
     label, unit = ALERT_METRICS[rule['metric']]
-    icon, word = ('🔴', 'FIRING') if event['state'] == 'firing' else ('✅', 'RESOLVED')
-    text = (f"{icon} {word}: {rule['name']} ({rule['scope_name']}). {label} "
-            f"{_fmt_value(event['value'], unit)} "
-            f"{'>' if event['state'] == 'firing' else '≤'} {_fmt_value(event['threshold'], unit)} "
-            f"over the last {rule['window_minutes']} min ({event['request_count']} requests)")
+    firing = event['state'] == 'firing'
+    icon, word = ('🔴', 'FIRING') if firing else ('✅', 'RESOLVED')
+    head = f"{icon} {word}: {rule['name']} ({rule['scope_name']}). "
+    window = f"the last {rule['window_minutes']} min"
+    if rule['metric'] == 'no_traffic':
+        count = _fmt_value(event['value'], unit)
+        if firing:
+            text = (head + f"Only {count} in {window}, expected at least "
+                    f"{_fmt_value(event['threshold'], unit)}. The API may be down or "
+                    f"no longer reporting.")
+        else:
+            text = head + f"Traffic is back: {count} in {window}."
+    else:
+        below = rule['metric'] in ALERT_BELOW_METRICS
+        op = ('<' if below else '>') if firing else ('≥' if below else '≤')
+        text = (head + f"{label} {_fmt_value(event['value'], unit)} {op} "
+                f"{_fmt_value(event['threshold'], unit)} over {window} "
+                f"({event['request_count']} requests)")
     return {
         'text': text,
         'content': text,  # Discord
@@ -1164,6 +1321,7 @@ def _alert_payload(rule, event):
             'name': rule['name'],
             'state': event['state'],
             'metric': rule['metric'],
+            'direction': 'below' if rule['metric'] in ALERT_BELOW_METRICS else 'above',
             'value': event['value'],
             'threshold': event['threshold'],
             'unit': unit,
@@ -1207,7 +1365,8 @@ def evaluate_alerts(now=None):
             try:
                 value, count = _alert_measure(rule, now)
                 prev = rule.state
-                new = prev if value is None else ('firing' if value > rule.threshold else 'ok')
+                new = prev if value is None else (
+                    'firing' if _breaches(rule.metric, value, rule.threshold) else 'ok')
                 snapshot = {
                     'id': rule.id, 'name': rule.name, 'metric': rule.metric,
                     'scope': rule.scope, 'scope_name': _scope_name(rule.scope),
@@ -1253,11 +1412,24 @@ _alert_thread = None
 
 
 def _alert_worker():
-    while not _stop_event.wait(ALERT_CHECK_SECONDS):
-        try:
-            evaluate_alerts()
-        except Exception:
-            logger.exception("Alert check failed")
+    """Alert rules every ALERT_CHECK_SECONDS; uptime checks that are due, on a shorter tick."""
+    uptime_tick = min(ALERT_CHECK_SECONDS, UPTIME_TICK_SECONDS)
+    next_alerts = time.monotonic() + ALERT_CHECK_SECONDS
+    next_uptime = time.monotonic() + uptime_tick
+    while not _stop_event.wait(max(0.0, min(next_alerts, next_uptime) - time.monotonic())):
+        now = time.monotonic()
+        if now >= next_alerts:
+            next_alerts = now + ALERT_CHECK_SECONDS
+            try:
+                evaluate_alerts()
+            except Exception:
+                logger.exception("Alert check failed")
+        if now >= next_uptime:
+            next_uptime = now + uptime_tick
+            try:
+                run_uptime_checks()
+            except Exception:
+                logger.exception("Uptime check failed")
 
 
 def _ensure_alert_worker():
@@ -1285,6 +1457,7 @@ def _rule_to_dict(rule):
         'metric': rule.metric,
         'metric_label': label,
         'unit': unit,
+        'direction': 'below' if rule.metric in ALERT_BELOW_METRICS else 'above',
         'threshold': rule.threshold,
         'window_minutes': rule.window_minutes,
         'min_requests': rule.min_requests,
@@ -1339,6 +1512,9 @@ def _parse_rule(data, existing=None):
     threshold = out.get('threshold', existing.threshold if existing else None)
     if ALERT_METRICS[metric][1] == '%' and threshold > 100:
         return None, ("'threshold' for a rate is a percentage (0-100)", 400)
+    if metric == 'no_traffic' and (threshold < 1 or threshold != int(threshold)):
+        return None, ("'threshold' for no_traffic is a whole number of requests (at least 1); "
+                      "the rule fires when fewer arrive", 400)
     if 'window_minutes' in data:
         if not _is_int(data['window_minutes']) or not 1 <= data['window_minutes'] <= 1440:
             return None, ("'window_minutes' must be an integer 1-1440", 400)
@@ -1461,6 +1637,425 @@ def check_alerts_now():
     if not _admin_ok():
         return _admin_required()
     return jsonify({'events': evaluate_alerts()}), 200
+
+
+# ---------------------------------------------------------------------------
+# Uptime checks: the tracker requests a URL itself, so an API that is completely
+# down (and therefore reports nothing) is still noticed
+# ---------------------------------------------------------------------------
+# How often the background worker looks for due checks (each check has its own interval)
+UPTIME_TICK_SECONDS = 15
+UPTIME_USER_AGENT = 'api-behavior-tracker-uptime'
+UPTIME_MAX_PARALLEL = 8
+
+
+class UptimeCheck(db.Model):
+    """Request url every interval_seconds; 'down' after failures_before_alert failures in a row."""
+    __tablename__ = 'uptime_checks'
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False)
+    url = db.Column(db.String(1000), nullable=False)
+    method = db.Column(db.String(10), nullable=False, default='GET')
+    expected_status = db.Column(db.Integer, nullable=True)  # None = any 2xx or 3xx
+    interval_seconds = db.Column(db.Integer, nullable=False, default=60)
+    timeout_seconds = db.Column(db.Float, nullable=False, default=10)
+    failures_before_alert = db.Column(db.Integer, nullable=False, default=2)
+    webhook_url = db.Column(db.String(1000), nullable=True)
+    is_active = db.Column(db.Boolean, nullable=False, default=True)
+    state = db.Column(db.String(10), nullable=False, default='unknown')  # unknown | up | down
+    consecutive_failures = db.Column(db.Integer, nullable=False, default=0)
+    last_status_code = db.Column(db.Integer, nullable=True)
+    last_latency_ms = db.Column(db.Float, nullable=True)
+    last_error = db.Column(db.String(300), nullable=True)
+    last_checked_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    last_changed_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False,
+                           default=lambda: datetime.now(timezone.utc))
+
+
+class UptimeEvent(db.Model):
+    """A check going down or coming back up, and whether its webhook was delivered."""
+    __tablename__ = 'uptime_events'
+
+    id = db.Column(db.Integer, primary_key=True)
+    check_id = db.Column(db.Integer, db.ForeignKey('uptime_checks.id'), nullable=False, index=True)
+    state = db.Column(db.String(10), nullable=False)  # 'down' | 'up'
+    status_code = db.Column(db.Integer, nullable=True)
+    error = db.Column(db.String(300), nullable=True)
+    latency_ms = db.Column(db.Float, nullable=True)
+    consecutive_failures = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, index=True,
+                           default=lambda: datetime.now(timezone.utc))
+    delivered = db.Column(db.Boolean, nullable=True)  # None = check has no webhook
+    delivery_error = db.Column(db.String(300), nullable=True)
+
+
+def _display_url(url):
+    """scheme://host[:port]/path: drops credentials and the query, which may hold tokens."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ''
+    if parsed.port:
+        host += f':{parsed.port}'
+    return f'{parsed.scheme}://{host}{parsed.path}'
+
+
+def probe_url(url, method='GET', timeout=10, expected_status=None):
+    """Request url once. Returns {ok, status_code, latency_ms, error}. Never raises."""
+    req = urllib.request.Request(url, method=method, headers={'User-Agent': UPTIME_USER_AGENT})
+    status, error = None, None
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = resp.status
+    except urllib.error.HTTPError as e:
+        status = e.code
+        e.close()
+    except urllib.error.URLError as e:
+        error = str(e.reason)[:300] or 'connection failed'
+    except Exception as e:  # timeouts, resets...
+        error = str(e)[:300] or e.__class__.__name__
+    latency = round((time.perf_counter() - start) * 1000, 2)
+    ok = False
+    if status is not None:
+        ok = status == expected_status if expected_status else 200 <= status < 400
+        if not ok:
+            error = f'HTTP {status}' + (f' (expected {expected_status})' if expected_status else '')
+    return {'ok': ok, 'status_code': status, 'latency_ms': latency, 'error': error}
+
+
+def _duration_text(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f'{seconds} s'
+    if seconds < 3600:
+        return f'{seconds // 60} min'
+    hours, minutes = divmod(seconds // 60, 60)
+    return f'{hours} h {minutes} min' if minutes else f'{hours} h'
+
+
+def _uptime_payload(check, event):
+    """Webhook body; 'text'/'content' make it a Slack/Discord message."""
+    where = f"{check['name']} ({check['display_url']})"
+    if event['state'] == 'down':
+        reason = event['error'] or f"HTTP {event['status_code']}"
+        n = event['consecutive_failures']
+        text = f"🔴 DOWN: {where}. {reason} ({n} failed check{'s' if n != 1 else ''} in a row)"
+    else:
+        text = f"✅ UP: {where} is back"
+        if event.get('down_seconds') is not None:
+            text += f" after {_duration_text(event['down_seconds'])}"
+        text += f". HTTP {event['status_code']} in {event['latency_ms']:g} ms"
+    return {
+        'text': text,
+        'content': text,
+        'uptime': {
+            'check_id': check['id'],
+            'name': check['name'],
+            'url': check['display_url'],
+            'state': event['state'],
+            'status_code': event['status_code'],
+            'error': event['error'],
+            'latency_ms': event['latency_ms'],
+            'consecutive_failures': event['consecutive_failures'],
+            'down_seconds': event.get('down_seconds'),
+            'at': event['at'],
+        },
+    }
+
+
+def _claim_due_checks(now, force):
+    """Mark the checks due now as checked and return snapshots of them.
+
+    The claim is an UPDATE ... WHERE last_checked_at is still old, so when several
+    processes run the checker, each check is requested by only one of them.
+    """
+    claimed = []
+    for check in UptimeCheck.query.filter_by(is_active=True).order_by(UptimeCheck.id).all():
+        # Slack so a check is not skipped for being a fraction of a second early
+        cutoff = now if force else now - timedelta(
+            seconds=check.interval_seconds - min(5.0, check.interval_seconds * 0.1))
+        last = check.last_checked_at
+        if last is not None and _aware_utc(last) > cutoff:
+            continue
+        query = UptimeCheck.query.filter(UptimeCheck.id == check.id)
+        query = query.filter(UptimeCheck.last_checked_at.is_(None)) if last is None else \
+            query.filter(UptimeCheck.last_checked_at <= cutoff)
+        if query.update({'last_checked_at': now}, synchronize_session=False) == 1:
+            claimed.append({
+                'id': check.id, 'name': check.name, 'url': check.url,
+                'display_url': _display_url(check.url), 'method': check.method,
+                'expected_status': check.expected_status,
+                'timeout_seconds': check.timeout_seconds,
+                'failures_before_alert': check.failures_before_alert,
+                'webhook_url': check.webhook_url,
+            })
+    db.session.commit()
+    return claimed
+
+
+def _record_probe(check, result, now):
+    """Store one probe result; returns an event dict when the check changed between up and down."""
+    row = db.session.get(UptimeCheck, check['id'])
+    if row is None or not row.is_active:
+        db.session.rollback()
+        return None  # deleted or paused while the request was in flight
+    prev = row.state
+    failures = 0 if result['ok'] else row.consecutive_failures + 1
+    if result['ok']:
+        new = 'up'
+    elif failures >= row.failures_before_alert:
+        new = 'down'
+    else:
+        new = prev  # not enough failures in a row yet
+    down_since = _aware_utc(row.last_changed_at) if prev == 'down' and row.last_changed_at else None
+    UptimeCheck.query.filter_by(id=row.id).update({
+        'consecutive_failures': failures,
+        'last_status_code': result['status_code'],
+        'last_latency_ms': result['latency_ms'],
+        'last_error': result['error'],
+    }, synchronize_session=False)
+    event = None
+    if new != prev and UptimeCheck.query.filter_by(id=row.id, state=prev).update(
+            {'state': new, 'last_changed_at': now}, synchronize_session=False) == 1:
+        # unknown -> up is the first successful check, not a recovery: no event
+        if new == 'down' or prev == 'down':
+            event = UptimeEvent(check_id=row.id, state=new, status_code=result['status_code'],
+                                error=result['error'], latency_ms=result['latency_ms'],
+                                consecutive_failures=failures, created_at=now)
+            db.session.add(event)
+    db.session.commit()
+    if event is None:
+        return None
+    return {
+        'id': event.id, 'check_id': row.id, 'name': check['name'], 'state': event.state,
+        'status_code': event.status_code, 'error': event.error, 'latency_ms': event.latency_ms,
+        'consecutive_failures': failures, 'at': now.isoformat(),
+        'down_seconds': (now - down_since).total_seconds() if down_since else None,
+    }
+
+
+def run_uptime_checks(now=None, force=False):
+    """Request every due check (all active ones with force=True).
+
+    Returns (results, events): one result per check requested, and the down/up events created.
+    """
+    now = now or datetime.now(timezone.utc)
+    with app.app_context():
+        due = _claim_due_checks(now, force)
+    if not due:
+        return [], []
+    with ThreadPoolExecutor(max_workers=min(UPTIME_MAX_PARALLEL, len(due))) as pool:
+        probes = list(pool.map(lambda c: probe_url(c['url'], c['method'], c['timeout_seconds'],
+                                                   c['expected_status']), due))
+    results, events = [], []
+    with app.app_context():
+        for check, result in zip(due, probes):
+            results.append(dict(result, check_id=check['id'], name=check['name']))
+            try:
+                event = _record_probe(check, result, now)
+            except Exception:
+                logger.exception("Saving uptime result failed for check %s", check['id'])
+                db.session.rollback()
+                continue
+            if event is None:
+                continue
+            if check['webhook_url']:
+                delivered, error = _post_webhook(check['webhook_url'], _uptime_payload(check, event))
+                UptimeEvent.query.filter_by(id=event['id']).update(
+                    {'delivered': delivered, 'delivery_error': error}, synchronize_session=False)
+                db.session.commit()
+                event.update(delivered=delivered, delivery_error=error)
+                if not delivered:
+                    logger.warning("Uptime webhook for check %s failed: %s", check['id'], error)
+            events.append(event)
+    return results, events
+
+
+def _check_to_dict(check):
+    return {
+        'id': check.id,
+        'name': check.name,
+        # Only scheme, host and path: a query string or user:password may hold secrets
+        'url': _display_url(check.url),
+        'method': check.method,
+        'expected_status': check.expected_status,
+        'interval_seconds': check.interval_seconds,
+        'timeout_seconds': check.timeout_seconds,
+        'failures_before_alert': check.failures_before_alert,
+        'is_active': check.is_active,
+        'state': check.state if check.is_active else 'paused',
+        'consecutive_failures': check.consecutive_failures,
+        'last_status_code': check.last_status_code,
+        'last_latency_ms': check.last_latency_ms,
+        'last_error': check.last_error,
+        'last_checked_at': _aware_utc(check.last_checked_at).isoformat() if check.last_checked_at else None,
+        'last_changed_at': _aware_utc(check.last_changed_at).isoformat() if check.last_changed_at else None,
+        'webhook_host': _webhook_host(check.webhook_url),
+        'created_at': _aware_utc(check.created_at).isoformat(),
+    }
+
+
+def _http_url_ok(url):
+    parsed = urlparse(url) if isinstance(url, str) else None
+    return (parsed is not None and parsed.scheme in ('http', 'https')
+            and bool(parsed.hostname) and len(url) <= 1000)
+
+
+def _parse_check(data, existing=None):
+    """Validate a create (existing=None) or partial update. Returns (fields, None) or (None, (msg, status))."""
+    if not isinstance(data, dict):
+        return None, ('body must be a JSON object', 400)
+    allowed = {'name', 'url', 'method', 'expected_status', 'interval_seconds', 'timeout_seconds',
+               'failures_before_alert', 'webhook_url', 'is_active'}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        return None, (f"unknown field(s): {', '.join(unknown)}", 400)
+    if existing is None:
+        missing = [f for f in ('name', 'url') if f not in data]
+        if missing:
+            return None, (f"missing field(s): {', '.join(missing)}", 400)
+    out = {}
+    if 'name' in data:
+        name = data['name']
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 100:
+            return None, ("'name' must be a non-empty string up to 100 chars", 400)
+        out['name'] = name.strip()
+    if 'url' in data:
+        if not _http_url_ok(data['url']):
+            return None, ("'url' must be an http(s) URL up to 1000 chars", 400)
+        out['url'] = data['url']
+    if 'method' in data:
+        method = data['method']
+        if not isinstance(method, str) or method.upper() not in ('GET', 'HEAD'):
+            return None, ("'method' must be GET or HEAD", 400)
+        out['method'] = method.upper()
+    if 'expected_status' in data:
+        status = data['expected_status']
+        if status is not None and (not _is_int(status) or not 100 <= status <= 599):
+            return None, ("'expected_status' must be an HTTP status 100-599, or null for any 2xx/3xx", 400)
+        out['expected_status'] = status
+    if 'interval_seconds' in data:
+        if not _is_int(data['interval_seconds']) or not 30 <= data['interval_seconds'] <= 3600:
+            return None, ("'interval_seconds' must be an integer 30-3600", 400)
+        out['interval_seconds'] = data['interval_seconds']
+    if 'timeout_seconds' in data:
+        if not _is_number(data['timeout_seconds']) or not 1 <= data['timeout_seconds'] <= 30:
+            return None, ("'timeout_seconds' must be a number 1-30", 400)
+        out['timeout_seconds'] = float(data['timeout_seconds'])
+    if 'failures_before_alert' in data:
+        if not _is_int(data['failures_before_alert']) or not 1 <= data['failures_before_alert'] <= 10:
+            return None, ("'failures_before_alert' must be an integer 1-10", 400)
+        out['failures_before_alert'] = data['failures_before_alert']
+    if 'webhook_url' in data:
+        url = data['webhook_url']
+        if url in (None, ''):
+            out['webhook_url'] = None
+        elif not _http_url_ok(url):
+            return None, ("'webhook_url' must be an http(s) URL up to 1000 chars", 400)
+        else:
+            out['webhook_url'] = url
+    if 'is_active' in data:
+        if not isinstance(data['is_active'], bool):
+            return None, ("'is_active' must be true or false", 400)
+        out['is_active'] = data['is_active']
+    return out, None
+
+
+@app.route('/api/uptime', methods=['GET'])
+@require_api_key
+def list_uptime_checks():
+    """Uptime checks and their current state."""
+    checks = [_check_to_dict(c) for c in UptimeCheck.query.order_by(UptimeCheck.id).all()]
+    return jsonify({
+        'down_count': sum(1 for c in checks if c['state'] == 'down'),
+        'background_checks': ALERT_CHECK_SECONDS > 0,
+        'checks': checks,
+    }), 200
+
+
+@app.route('/api/uptime/events', methods=['GET'])
+@require_api_key
+def list_uptime_events():
+    """Most recent down/up events, newest first."""
+    limit = max(1, min(request.args.get('limit', 20, type=int), 200))
+    rows = db.session.query(UptimeEvent, UptimeCheck.name).join(
+        UptimeCheck, UptimeCheck.id == UptimeEvent.check_id
+    ).order_by(desc(UptimeEvent.created_at), desc(UptimeEvent.id)).limit(limit).all()
+    return jsonify({'events': [
+        {
+            'id': e.id,
+            'check_id': e.check_id,
+            'check_name': name,
+            'state': e.state,
+            'status_code': e.status_code,
+            'error': e.error,
+            'latency_ms': e.latency_ms,
+            'consecutive_failures': e.consecutive_failures,
+            'created_at': _aware_utc(e.created_at).isoformat(),
+            'delivered': e.delivered,
+            'delivery_error': e.delivery_error,
+        }
+        for e, name in rows
+    ]}), 200
+
+
+@app.route('/api/uptime', methods=['POST'])
+def create_uptime_check():
+    if not _admin_ok():
+        return _admin_required()
+    fields, err = _parse_check(request.get_json(silent=True))
+    if err:
+        return jsonify({'error': err[0]}), err[1]
+    check = UptimeCheck(**fields)
+    db.session.add(check)
+    db.session.commit()
+    return jsonify(_check_to_dict(check)), 201
+
+
+@app.route('/api/uptime/<int:check_id>', methods=['PATCH'])
+def update_uptime_check(check_id):
+    if not _admin_ok():
+        return _admin_required()
+    check = db.session.get(UptimeCheck, check_id)
+    if check is None:
+        return jsonify({'error': 'uptime check not found'}), 404
+    fields, err = _parse_check(request.get_json(silent=True), existing=check)
+    if err:
+        return jsonify({'error': err[0]}), err[1]
+    for key, value in fields.items():
+        setattr(check, key, value)
+    # Pausing, or pointing the check somewhere else, starts it over: the old
+    # state says nothing about the new target
+    if fields.get('is_active') is False or any(
+            k in fields for k in ('url', 'method', 'expected_status')):
+        check.state = 'unknown'
+        check.consecutive_failures = 0
+        check.last_checked_at = None
+    db.session.commit()
+    return jsonify(_check_to_dict(check)), 200
+
+
+@app.route('/api/uptime/<int:check_id>', methods=['DELETE'])
+def delete_uptime_check(check_id):
+    if not _admin_ok():
+        return _admin_required()
+    check = db.session.get(UptimeCheck, check_id)
+    if check is None:
+        return jsonify({'error': 'uptime check not found'}), 404
+    UptimeEvent.query.filter_by(check_id=check_id).delete(synchronize_session=False)
+    db.session.delete(check)
+    db.session.commit()
+    return '', 204
+
+
+@app.route('/api/uptime/check', methods=['POST'])
+def run_uptime_checks_now():
+    """Request every active check right away (for testing, or driving checks from cron)."""
+    if not _admin_ok():
+        return _admin_required()
+    results, events = run_uptime_checks(force=True)
+    return jsonify({'results': results, 'events': events}), 200
 
 
 if __name__ == '__main__':

@@ -103,4 +103,4 @@ def test_list_projects_never_exposes_keys(client, projects):
     rows = resp.get_json()['projects']
     assert [(p['name'], p['is_active']) for p in rows] == [('shop', True), ('blog', False)]
     for p in rows:
-        assert set(p) == {'id', 'name', 'key_prefix', 'is_active', 'created_at'}
+        assert set(p) == {'id', 'name', 'key_prefix', 'is_active', 'created_at', 'last_event_at'}

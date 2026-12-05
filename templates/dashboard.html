@@ -99,7 +99,7 @@
     /* alerts */
     .alerts,.events{list-style:none;margin:0;padding:0;display:grid;gap:8px}
     .alert{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:6px 14px;padding:12px 14px;border-radius:18px;background:var(--soft)}
-    .alert.firing{background:color-mix(in srgb,var(--coral) 16%,var(--card));box-shadow:0 0 0 1.5px color-mix(in srgb,var(--coral) 45%,transparent) inset}
+    .alert.firing,.alert.down{background:color-mix(in srgb,var(--coral) 16%,var(--card));box-shadow:0 0 0 1.5px color-mix(in srgb,var(--coral) 45%,transparent) inset}
     .alert b{font:600 16px/1.2 var(--head);display:block;overflow-wrap:anywhere}
     .alert .cond{color:var(--mute);font-weight:600;font-size:14px}
     .alert .now{text-align:right;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -107,7 +107,9 @@
     .pill{display:inline-flex;align-items:center;gap:6px;min-width:92px;justify-content:center;padding:4px 12px;border-radius:99px;font-weight:800;font-size:13px;white-space:nowrap}
     .pill.firing{background:#c4502e;color:#fff}
     .pill.ok{background:color-mix(in srgb,#2a9d8f 18%,var(--card));color:light-dark(#1d6f65,#7fd6c9)}
-    .pill.paused,.pill.waiting{background:var(--card);color:var(--mute);box-shadow:0 0 0 1.5px var(--line) inset}
+    .pill.down{background:#c4502e;color:#fff}
+    .pill.up{background:color-mix(in srgb,#2a9d8f 18%,var(--card));color:light-dark(#1d6f65,#7fd6c9)}
+    .pill.paused,.pill.waiting,.pill.unknown{background:var(--card);color:var(--mute);box-shadow:0 0 0 1.5px var(--line) inset}
     .events-h{font:600 15px var(--head);margin:18px 0 8px;color:var(--mute)}
     .events li{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;font-size:14px;padding:6px 2px;border-bottom:1.5px dashed var(--line)}
     .events li:last-child{border-bottom:0}
@@ -219,6 +221,16 @@
         <div id="alertEventsWrap" hidden>
           <h3 class="events-h">Recent activity</h3>
           <ul id="alertEvents" class="events"></ul>
+        </div>
+      </section>
+
+      <section class="card" id="uptimeCard">
+        <div class="card-h"><h2>Uptime</h2><span id="uptimeNote">The tracker requests these URLs itself</span></div>
+        <div id="uptimeEmpty" class="empty" hidden>No uptime checks yet. An admin can add one with <code>POST /api/uptime</code> (see the README).</div>
+        <ul id="uptimeList" class="alerts" aria-label="Uptime checks"></ul>
+        <div id="uptimeEventsWrap" hidden>
+          <h3 class="events-h">Recent activity</h3>
+          <ul id="uptimeEvents" class="events"></ul>
         </div>
       </section>
 
@@ -657,7 +669,12 @@
     };
 
     function fmtAlertValue(v, unit) {
-      return unit === '%' ? Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 }) + '%' : fmtMs(v);
+      if (unit === '%') return Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 }) + '%';
+      if (unit === 'requests') {
+        const n = Math.round(Number(v));
+        return n.toLocaleString() + (n === 1 ? ' request' : ' requests');
+      }
+      return fmtMs(v);
     }
 
     function el(tag, className, text) {
@@ -677,8 +694,10 @@
 
       const text = el('div');
       text.append(el('b', null, rule.name));
-      text.append(el('span', 'cond', rule.metric_label + ' above ' + fmtAlertValue(rule.threshold, rule.unit) +
-        ' · last ' + rule.window_minutes + ' min · ' + rule.project_name));
+      const cond = rule.metric === 'no_traffic'
+        ? 'Fewer than ' + fmtAlertValue(rule.threshold, rule.unit)
+        : rule.metric_label + ' above ' + fmtAlertValue(rule.threshold, rule.unit);
+      text.append(el('span', 'cond', cond + ' · last ' + rule.window_minutes + ' min · ' + rule.project_name));
       li.append(text);
 
       const now = el('div', 'now');
@@ -686,7 +705,11 @@
         now.textContent = '—';
       } else if (rule.last_value != null) {
         now.textContent = fmtAlertValue(rule.last_value, rule.unit);
-        now.append(el('small', null, 'now, ' + Number(rule.last_request_count).toLocaleString() + ' requests'));
+        now.append(el('small', null, rule.metric === 'no_traffic' ? 'now'
+          : 'now, ' + Number(rule.last_request_count).toLocaleString() + ' requests'));
+      } else if (rule.last_checked_at && rule.metric === 'no_traffic') {
+        now.textContent = '—';
+        now.append(el('small', null, 'project is deactivated'));
       } else if (rule.last_checked_at) {
         now.textContent = Number(rule.last_request_count || 0).toLocaleString() + ' requests';
         now.append(el('small', null, 'needs ' + Number(rule.min_requests).toLocaleString() + ' to judge'));
@@ -697,12 +720,16 @@
       return li;
     }
 
-    function renderAlertEvent(ev, unitByRule) {
+    function renderAlertEvent(ev, ruleById) {
       const li = el('li');
       const fired = ev.state === 'firing';
       li.append(el('span', 'what', (fired ? '🔴 Fired' : '✅ Resolved') + ' · ' + ev.rule_name));
-      const unit = unitByRule[ev.rule_id];
-      if (unit) li.append(el('span', null, fmtAlertValue(ev.value, unit) + (fired ? ' > ' : ' ≤ ') + fmtAlertValue(ev.threshold, unit)));
+      const rule = ruleById[ev.rule_id];
+      if (rule) {
+        const below = rule.direction === 'below';
+        const op = fired ? (below ? ' < ' : ' > ') : (below ? ' ≥ ' : ' ≤ ');
+        li.append(el('span', null, fmtAlertValue(ev.value, rule.unit) + op + fmtAlertValue(ev.threshold, rule.unit)));
+      }
       const at = new Date(ev.created_at);
       li.append(el('span', 'when', dayFmt.format(at) + ', ' + timeFmt.format(at)));
       if (ev.delivered === true) li.append(el('span', 'note', 'webhook sent'));
@@ -712,7 +739,6 @@
 
     async function loadAlerts() {
       const list = document.getElementById('alertList');
-      const badge = document.getElementById('firingBadge');
       try {
         const [data, evData] = await Promise.all([getJson('/api/alerts'), getJson('/api/alerts/events?limit=8')]);
         const rules = data.rules || [];
@@ -727,21 +753,114 @@
         list.replaceChildren.apply(list, rules.map(renderAlertRule));
         showEmpty('alertsEmpty', list, rules.length === 0);
 
-        const unitByRule = {};
-        rules.forEach(function (r) { unitByRule[r.id] = r.unit; });
+        const ruleById = {};
+        rules.forEach(function (r) { ruleById[r.id] = r; });
         const events = evData.events || [];
         const evList = document.getElementById('alertEvents');
-        evList.replaceChildren.apply(evList, events.map(function (ev) { return renderAlertEvent(ev, unitByRule); }));
+        evList.replaceChildren.apply(evList, events.map(function (ev) { return renderAlertEvent(ev, ruleById); }));
         document.getElementById('alertEventsWrap').hidden = events.length === 0;
 
-        const firing = data.firing_count || 0;
-        badge.hidden = firing === 0;
-        badge.textContent = '● ' + firing + (firing === 1 ? ' alert firing' : ' alerts firing');
+        problems.firing = data.firing_count || 0;
       } catch (err) {
-        badge.hidden = true;
+        problems.firing = 0;
         document.getElementById('alertsEmpty').textContent = 'Could not load alerts';
         showEmpty('alertsEmpty', list, true);
       }
+      updateBadge();
+    }
+
+    // Badge under the greeting: firing alerts and down uptime checks
+    const problems = { firing: 0, down: 0 };
+    function updateBadge() {
+      const badge = document.getElementById('firingBadge');
+      const parts = [];
+      if (problems.firing) parts.push(problems.firing + (problems.firing === 1 ? ' alert firing' : ' alerts firing'));
+      if (problems.down) parts.push(problems.down + (problems.down === 1 ? ' check down' : ' checks down'));
+      badge.hidden = parts.length === 0;
+      badge.textContent = '● ' + parts.join(' · ');
+      badge.href = problems.firing ? '#alertsCard' : '#uptimeCard';
+    }
+
+    // ---- Uptime checks (global, like alerts) ----
+    const UPTIME_PILLS = {
+      down: ['down', '● Down'],
+      up: ['up', '✓ Up'],
+      unknown: ['unknown', '… Pending'],
+      paused: ['paused', 'Paused']
+    };
+
+    function everyText(seconds) {
+      return seconds % 60 === 0 ? (seconds === 60 ? 'every minute' : 'every ' + seconds / 60 + ' min')
+        : 'every ' + seconds + ' s';
+    }
+
+    function renderUptimeCheck(c) {
+      const li = el('li', 'alert' + (c.state === 'down' ? ' down' : ''));
+      const pill = UPTIME_PILLS[c.state] || UPTIME_PILLS.unknown;
+      li.append(el('span', 'pill ' + pill[0], pill[1]));
+
+      const text = el('div');
+      text.append(el('b', null, c.name));
+      text.append(el('span', 'cond', c.method + ' ' + c.url + ' · ' + everyText(c.interval_seconds) +
+        (c.failures_before_alert > 1 ? ' · down after ' + c.failures_before_alert + ' failures' : '')));
+      li.append(text);
+
+      const now = el('div', 'now');
+      if (!c.is_active) {
+        now.textContent = '—';
+      } else if (!c.last_checked_at) {
+        now.textContent = 'Not checked yet';
+      } else if (c.last_error) {
+        now.textContent = c.last_status_code ? 'HTTP ' + c.last_status_code : 'No response';
+        const why = c.last_status_code ? '' : c.last_error;
+        now.append(el('small', null, (why ? shorten(why, 36) + ' · ' : '') +
+          c.consecutive_failures + (c.consecutive_failures === 1 ? ' failure' : ' failures') + ' in a row'));
+      } else {
+        now.textContent = fmtMs(c.last_latency_ms);
+        const at = new Date(c.last_checked_at);
+        now.append(el('small', null, 'HTTP ' + c.last_status_code + ' · ' + timeFmt.format(at)));
+      }
+      li.append(now);
+      return li;
+    }
+
+    function renderUptimeEvent(ev) {
+      const li = el('li');
+      const down = ev.state === 'down';
+      li.append(el('span', 'what', (down ? '🔴 Down' : '✅ Up') + ' · ' + ev.check_name));
+      li.append(el('span', null, down ? (ev.error || 'HTTP ' + ev.status_code)
+        : 'HTTP ' + ev.status_code + ' in ' + fmtMs(ev.latency_ms)));
+      const at = new Date(ev.created_at);
+      li.append(el('span', 'when', dayFmt.format(at) + ', ' + timeFmt.format(at)));
+      if (ev.delivered === true) li.append(el('span', 'note', 'webhook sent'));
+      if (ev.delivered === false) li.append(el('span', 'note bad', 'webhook failed' + (ev.delivery_error ? ': ' + ev.delivery_error : '')));
+      return li;
+    }
+
+    async function loadUptime() {
+      const list = document.getElementById('uptimeList');
+      try {
+        const [data, evData] = await Promise.all([getJson('/api/uptime'), getJson('/api/uptime/events?limit=8')]);
+        const checks = data.checks || [];
+        setText('uptimeNote', data.background_checks ? 'The tracker requests these URLs itself'
+          : 'Background checks off: run POST /api/uptime/check from cron');
+        checks.sort(function (a, b) {
+          return (b.state === 'down') - (a.state === 'down') || a.name.localeCompare(b.name);
+        });
+        list.replaceChildren.apply(list, checks.map(renderUptimeCheck));
+        showEmpty('uptimeEmpty', list, checks.length === 0);
+
+        const events = evData.events || [];
+        const evList = document.getElementById('uptimeEvents');
+        evList.replaceChildren.apply(evList, events.map(renderUptimeEvent));
+        document.getElementById('uptimeEventsWrap').hidden = events.length === 0;
+        problems.down = data.down_count || 0;
+      } catch (err) {
+        problems.down = 0;
+        document.getElementById('uptimeEmpty').textContent = 'Could not load uptime checks';
+        showEmpty('uptimeEmpty', list, true);
+      }
+      updateBadge();
     }
 
     async function loadDashboard() {
@@ -750,6 +869,7 @@
       updateScopeLine();
       setText('timeseriesNote', timeseriesScale(Number(h)).note);
       loadAlerts();
+      loadUptime();
 
       // 1) Summary cards — fields from GET /api/analytics/summary
       try {
